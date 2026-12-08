@@ -38,10 +38,12 @@ roles.
 | Part 1: single Keycloak container, realm, MFA, SSO, audit events | Complete (Git tag `part1-complete`) |
 | Part 2, Phase 0: pinned versions, realm aligned with the documents, workstation checks | Complete |
 | Part 2, Phase 1: optimized Keycloak image, containerized sample app, demo users separated from the realm | Complete |
-| Part 2, later phases: cluster, database, TLS proxy, runbooks | Not started |
+| Part 2, Phase 2: kind cluster with an enforcing network plugin, Pod Security labels, local certificate authority, Secrets | Complete |
+| Part 2, later phases: database, Keycloak on Kubernetes, TLS proxy, runbooks | Not started |
 
 The Part 1 quick start below builds Part 1 as tagged (`git checkout part1-complete`).
-The current images are run as described under "Running the Phase 1 images". Part 2
+The current images are run as described under "Running the Phase 1 images", and the
+cluster foundation is built as described under "Building the cluster foundation". Part 2
 changes are recorded in `docs/build-process.md` under "Part 2: Kubernetes
 deployment".
 
@@ -104,9 +106,11 @@ hospital-iam/
                    scripts/split_demo_users.py
   app/             app.py, requirements.txt, Dockerfile, .dockerignore
                    (proof-of-concept sample apps)
-  k8s/             cluster/, base/, overlays/local/ (empty until later phases)
+  k8s/             cluster/kind-config.yaml, base/ (namespace.yaml, pki.yaml,
+                   kustomization.yaml), overlays/local/ (empty until later phases)
   nginx/           reverse proxy configuration (empty until later phases)
-  scripts/         preflight.sh, verify_realm.sh, reconcile_realm.py
+  scripts/         preflight.sh, verify_realm.sh, reconcile_realm.py,
+                   k8s_env.sh, test_netpol.sh, create_secrets.sh, verify_phase2.sh
   docs/            build-process.md, role-matrix.md, testing-guide.md,
                    runbooks/ (empty until later phases)
   .env.example     variable names only, no values; real .env is git-ignored
@@ -231,9 +235,73 @@ The `part2` images are production-shaped: Keycloak runs with `start --optimized`
 against PostgreSQL, and the application runs under gunicorn as a non-root user. They
 are served over plain HTTP on `localhost` until the TLS proxy is added in a later phase.
 
+## Building the cluster foundation (Phase 2, branch `part2`)
+
+Prerequisites: Docker running, `kubectl` 1.36, `kind` v0.33.0, a `.env` in which every
+variable has a value (see "Secrets"), and the three public hostnames in `/etc/hosts`
+(see "Part 2 workstation checks"). Run every command from the repository root. In each
+new terminal, load the pinned versions, the secrets and the `k` shortcut (a function for
+`kubectl --context kind-hospital-iam`, so a command can never reach another cluster):
+
+```bash
+. scripts/k8s_env.sh
+```
+
+**1. Create the cluster.** One node, no built-in network plugin, host ports 443 and 80
+forwarded to the NodePorts the proxy will use. The node stays `NotReady` until the
+network plugin is installed.
+
+```bash
+kind create cluster --config k8s/cluster/kind-config.yaml
+```
+
+**2. Install Calico**, which enforces NetworkPolicy, and wait until every row of
+`tigerastatus` is Available.
+
+```bash
+BASE="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests"
+k create -f "$BASE/v3_projectcalico_org.yaml"
+k create -f "$BASE/tigera-operator.yaml"
+k create -f "$BASE/custom-resources.yaml"
+k get tigerastatus
+```
+
+**3. Create the namespace** (Pod Security labels), **install cert-manager**, then create the
+local CA and the server certificate.
+
+```bash
+k apply -f k8s/base/namespace.yaml
+k apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+k -n cert-manager wait --for=condition=Available deployment --all --timeout=240s
+k apply -k k8s/base
+k -n hospital-iam wait --for=condition=Ready certificate/hospital-ca certificate/hospital-tls --timeout=120s
+```
+
+**4. Trust the local CA on the workstation** (macOS, this user only, TLS only). The CA
+certificate is public; `cluster-ca.pem` is git-ignored.
+
+```bash
+k -n hospital-iam get secret hospital-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > cluster-ca.pem
+security add-trusted-cert -p ssl -r trustRoot -k ~/Library/Keychains/login.keychain-db cluster-ca.pem
+```
+
+**5. Create the Secrets and run the check.**
+
+```bash
+bash scripts/create_secrets.sh
+bash scripts/verify_phase2.sh
+```
+
+`scripts/test_netpol.sh` (also run by the check) proves that a deny policy really blocks
+traffic. `docs/testing-guide.md` lists what the check covers and how to test each part by hand.
+
+**To delete the cluster** run `kind delete cluster --name hospital-iam`. A new cluster gets a
+new certificate authority, so remove the old trust with `security remove-trusted-cert
+cluster-ca.pem` and repeat step 4.
+
 ## Part 2 workstation checks
 
-Part 2 adds two scripts. Both are run from the repository root.
+Two scripts check the workstation and the realm. Both are run from the repository root.
 
 ```bash
 bash scripts/preflight.sh
@@ -243,8 +311,8 @@ Read-only. Checks the Git branch and tag, that `.env` is git-ignored, the realm
 values against `versions.env`, the installed tools (Python, OpenSSL, Docker,
 kubectl, kind), Docker's memory, that `iam.hospital.test`, `apps.hospital.test`
 and `iam-admin.hospital.test` resolve to `127.0.0.1` (add them to `/etc/hosts`),
-and that host ports 443 and 80 are free. It exits with an error if a check
-fails.
+and that host ports 443 and 80 are free or are published by the cluster's own node
+container. It exits with an error if a check fails.
 
 ```bash
 set -a; . ./.env; set +a
@@ -255,11 +323,15 @@ With the Keycloak container from the quick start running, signs in as the admin
 and prints the realm's session and password settings as the server reports them.
 If the sign-in is refused, the script prints Keycloak's reason.
 
+The cluster has its own check, `bash scripts/verify_phase2.sh`, described under "Building
+the cluster foundation".
+
 ## Testing
 
 `docs/testing-guide.md` is a step-by-step walkthrough for trying out the system as
 run in "Running the Phase 1 images": the accounts to use, what to look at in the admin
-console, and ten short tests with expected results.
+console, and ten short tests with expected results. It ends with a section on checking
+the cluster foundation.
 
 ## Hospital realm
 
@@ -296,6 +368,10 @@ applications enforce it, is in `docs/role-matrix.md`.
 | Client secrets | Supplied from the environment at startup; never stored in the repository |
 | Audit logging | User and admin events saved and written to the server log, including successful sign-ins |
 | Demo users | Not in the realm file or any image; created at load time with a temporary password taken from the environment |
+| Network policy | Calico enforces NetworkPolicy; a deny policy is proven to block traffic by `scripts/test_netpol.sh` |
+| Pod Security | Namespace `hospital-iam` enforces `baseline` and warns and audits at `restricted`, pinned to Kubernetes 1.36 |
+| TLS certificates | A local CA (fictional) signs one server certificate for the three public hostnames; cert-manager renews it automatically |
+| Cluster Secrets | One Secret per consumer, created from `.env`; values are validated and never printed or committed |
 
 Details and reasoning are in `docs/build-process.md`.
 
@@ -310,4 +386,11 @@ quotes, or similar can work in one place and be rejected in the other.
 `.env.example` also lists three Part 2 variables: `DEMO_USER_PASSWORD` (the temporary
 password the loader gives every demo user, at least 14 characters), `KEYCLOAK_DB_PASSWORD`
 (the database password used by PostgreSQL and Keycloak), and `POSTGRES_PASSWORD`
-(used once the cluster is built).
+(the PostgreSQL superuser password).
+
+In the cluster, `scripts/create_secrets.sh` turns the nine `.env` variables into six
+Secrets in the `hospital-iam` namespace, one per consumer: `keycloak-admin`,
+`keycloak-db`, `postgres-superuser`, `client-secrets`, `app-session` and `demo-users`.
+It refuses to create anything if a value is empty or contains a character other than
+letters, digits, `.`, `_` or `-`, and it never prints a value. Kubernetes Secrets are
+base64-encoded, not encrypted; see the limitations in `docs/build-process.md`.

@@ -3,7 +3,9 @@
 A step-by-step walkthrough for trying out the project without reading the build
 process. Everything here uses fictional users and data. It describes the system as
 run on branch `part2` (README, "Running the Phase 1 images"). The single-container
-Part 1 system is on the `part1-complete` tag.
+Part 1 system is on the `part1-complete` tag. The Kubernetes cluster foundation
+(Part 2, Phase 2) is checked separately, in the last section; it does not need the
+containers described here.
 
 ## Before you begin
 
@@ -212,3 +214,131 @@ To recreate only the demo users, run `python3 keycloak/demo/load_demo_users.py
 | Redirect or cookie errors | Use `http://localhost:5050`, not `127.0.0.1` |
 | Authenticator codes are rejected | Make sure the phone's clock is set automatically |
 | An authenticator entry stops working after removing the containers | Expected; the database, and with it every enrollment, is discarded |
+
+## Checking the cluster foundation (Part 2, Phase 2)
+
+These checks cover the Kubernetes cluster built in the README section "Building the
+cluster foundation". They use no demo users and need none of the containers above.
+Docker must be running, and every terminal needs the shortcut loaded first:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+### Everything at once
+
+```bash
+bash scripts/verify_phase2.sh
+```
+
+**Expect:** `[ OK ]` lines in the sections Cluster, Network plugin, Namespace and Pod
+Security, Certificates, Secrets and Nothing leaked into Git, then the versions in use
+and a last line of `0 failure(s)`. A `[WARN]` line is not a failure; it names a
+point to look at, for example macOS not reporting the certificate as trusted (see test
+F). The script takes about a minute, because it runs the network test below.
+
+### One part at a time
+
+**A. The node and the published ports.**
+
+```bash
+k get nodes
+docker ps --filter name=hospital-iam-control-plane --format '{{.Ports}}'
+```
+
+**Expect:** one node, `hospital-iam-control-plane`, `Ready`, version v1.36.4. The ports
+include `127.0.0.1:443->30443/tcp` and `127.0.0.1:80->30080/tcp`. A node that is
+`NotReady` means the network plugin is missing or still starting.
+
+**B. The network plugin.**
+
+```bash
+k get tigerastatus
+k -n calico-system get pods
+k get ippools
+```
+
+**Expect:** every `tigerastatus` row has AVAILABLE `True` and DEGRADED `False`, every pod
+in `calico-system` is `Running`, and the pool `default-ipv4-ippool` is `192.168.0.0/16`.
+
+**C. NetworkPolicy is really enforced.**
+
+```bash
+bash scripts/test_netpol.sh
+```
+
+**Expect:** three `[ OK ]` lines (the client reaches the server before any policy; after
+`deny-all-ingress` the connection is blocked; after `allow-client` access returns) and
+`3 passed, 0 failed.` The test namespace is removed afterwards (`k get ns netpol-test`
+reports it as not found or terminating). A `[FAIL]` on the second line means the cluster
+accepts policies without enforcing them.
+
+**D. Pod Security.**
+
+```bash
+k get ns hospital-iam --show-labels
+k -n hospital-iam run pss-privileged --image="$NGINX_IMAGE" --dry-run=server \
+  --overrides='{"spec":{"containers":[{"name":"pss-privileged","image":"'"$NGINX_IMAGE"'","securityContext":{"privileged":true}}]}}'
+k -n hospital-iam run pss-plain --image="$NGINX_IMAGE" --dry-run=server
+```
+
+**Expect:** the labels show `enforce=baseline`, `warn=restricted` and `audit=restricted`,
+each with a `-version=v1.36` label. The privileged pod is refused with `violates
+PodSecurity "baseline:v1.36": privileged`. The plain pod is accepted as a dry run
+(`pod/pss-plain created (server dry run)`) after a warning that it would violate
+`restricted:v1.36`, naming `allowPrivilegeEscalation`, `capabilities.drop`, `runAsNonRoot`
+and `seccompProfile`. Nothing is created in either case.
+
+**E. The certificates.**
+
+```bash
+k -n hospital-iam get issuer,certificate
+k -n hospital-iam get secret hospital-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/leaf-chain.pem
+openssl x509 -in /tmp/leaf-chain.pem -noout -issuer -dates
+openssl x509 -in /tmp/leaf-chain.pem -noout -text | grep -A1 'Subject Alternative Name'
+```
+
+**Expect:** both issuers and both certificates `True`. The issuer is `Hospital IAM Local
+CA (fictional)`, the validity is 90 days, and the Subject Alternative Names are
+`iam.hospital.test`, `apps.hospital.test` and `iam-admin.hospital.test`. The subject is
+empty; that is intended (README and build process, Part 2, Phase 2).
+
+**F. The workstation trusts the CA (macOS).**
+
+```bash
+openssl x509 -in /tmp/leaf-chain.pem > /tmp/leaf.pem
+security verify-cert -c /tmp/leaf.pem -p ssl -s iam.hospital.test
+rm /tmp/leaf.pem /tmp/leaf-chain.pem
+```
+
+**Expect:** the output contains `certificate verification successful`. The lines about
+extended validation and Certificate Transparency that follow apply only to public
+certificate authorities and can be ignored.
+
+**G. The Secrets hold the expected keys.** This prints key names and value lengths,
+never values:
+
+```bash
+for s in keycloak-admin keycloak-db postgres-superuser client-secrets app-session demo-users; do
+  printf '%-20s' "$s"
+  k -n hospital-iam get secret "$s" -o json | python3 -c 'import sys,json,base64; d=json.load(sys.stdin)["data"]; print(", ".join("%s(%d chars)"%(k,len(base64.b64decode(v))) for k,v in sorted(d.items())))'
+done
+```
+
+**Expect:** six lines, each listing the keys in the Secret table of `docs/build-process.md`
+(Part 2, Phase 2, decision 7), with a length above zero.
+
+### Troubleshooting the cluster
+
+| Symptom | Cause and fix |
+|---|---|
+| `zsh: command not found: k` | `k` is a shell function that exists only in the terminal that loaded it. Run `. scripts/k8s_env.sh` from the repository root |
+| `failed to get docker info`, or `connection refused` on `127.0.0.1:<port>` | Docker is not running, and the cluster is a Docker container. Start Docker Desktop, wait until `docker info` works, and try again; the existing cluster resumes |
+| `kind create cluster` fails because a port is in use | Something else listens on host port 443 or 80. Choose other ports, set the same two values as `hostPort` in `k8s/cluster/kind-config.yaml` and as `HOST_HTTPS_PORT` and `HOST_HTTP_PORT` in `versions.env`, and carry the port into every later URL |
+| `tigerastatus` shows `Degraded` with "failed calling webhook ... connection refused" right after the install | The operator created resources before the webhook pods were listening. Wait a minute and read the table again; it settles without action |
+| A node stays `NotReady` | No network plugin is installed yet, or Calico's pods are still starting: `k -n calico-system get pods` |
+| `scripts/create_secrets.sh` prints `.env: NAME contains a character other than ...` or `NAME is empty` | Nothing was created. Correct that value in `.env` (letters, digits, `.`, `_`, `-` only) and run the script again |
+| `Namespace hospital-iam does not exist` from `create_secrets.sh` | Apply the namespace first: `k apply -f k8s/base/namespace.yaml` |
+| `unknown option -ext` from `openssl` | macOS ships LibreSSL. Use `openssl x509 -noout -text` and `grep`, as in test E |
+| `security verify-cert` reports the certificate as untrusted | The trust step was not completed or the prompt was dismissed. Repeat the `security add-trusted-cert` command from the README. After the cluster is recreated, the new CA must be trusted again |
+| `preflight.sh` reports something listening on port 443 or 80 | Another program holds the port. The cluster's own node container is accepted and reported as such |

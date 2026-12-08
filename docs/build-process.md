@@ -1234,3 +1234,348 @@ hospital-iam/
 - The Part 1 quick start no longer works on this branch, because the Keycloak
   image is no longer in development mode and the realm has no users. Part 1 can
   still be built from the `part1-complete` tag.
+
+---
+
+## Part 2, Phase 2: Cluster foundation
+
+### Goal
+
+Stand up an empty but correctly configured Kubernetes cluster: a network plugin
+that really enforces NetworkPolicy, a namespace with Pod Security labels, a local
+certificate authority that issues the TLS certificate, and the Secrets the later
+workloads will use. No application workload runs in this phase.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-07 to 2026-12-08 |
+| Host | macOS on Apple silicon (arm64) |
+| Docker | 29.7.2 |
+| kind | v0.33.0 |
+| kubectl (client) | v1.36.1 |
+| Kubernetes | v1.36.4 (`kindest/node`, pinned by digest) |
+| Calico | v3.33.0, installed through the Tigera operator (operator image v1.44.0) |
+| cert-manager | v1.21.3 |
+| Cluster and namespace | both named `hospital-iam` |
+
+### Decisions
+
+**1. One node, and no built-in network plugin.**
+`k8s/cluster/kind-config.yaml` creates a single control-plane node and sets
+`disableDefaultCNI: true`, so the cluster has no pod network until Calico is
+installed. The pod range is `192.168.0.0/16`, the range Calico's kind
+instructions use, and it is the range of Calico's default IP pool, so nothing
+needs editing in Calico's manifests. A single node is enough because every
+workload in this project runs as one replica, and it keeps the cluster within the
+7.7 GB that Docker has. The node image is pinned by digest and is the same value
+as `K8S_NODE_IMAGE` in `versions.env`.
+
+**2. Calico enforces NetworkPolicy, and enforcement is tested.**
+A NetworkPolicy that the network plugin does not enforce is accepted and then
+ignored, which fails silently. For that reason the cluster is not trusted to
+enforce policy because a plugin is installed; `scripts/test_netpol.sh` checks it
+by behavior. It creates a throwaway namespace with two pods (`server` and
+`client`, both from the pinned nginx image) and checks three things in order:
+
+1. With no policy, the client reaches the server.
+2. After a `deny-all-ingress` policy is applied to the server, the client no
+   longer reaches it.
+3. After an `allow-client` rule is added, the client reaches the server again.
+
+The third check separates a policy that selects traffic from a network that is
+simply broken. A cluster that accepts policies without enforcing them fails at
+check 2. The namespace is deleted when the script ends, and the exit status is
+non-zero if any check fails.
+
+Calico is installed from three manifests at the version in `versions.env`: the
+custom resource definitions for Kubernetes 1.36 (`v3_projectcalico_org.yaml`),
+the Tigera operator, and the default `custom-resources.yaml`. They are created
+with `kubectl create`, which Calico's documentation uses because the definitions
+are too large for `kubectl apply`'s annotation. The pin is deliberate: Calico's
+documentation showed a newer patch release (3.33.1) when this was built, and the
+version only changes when `versions.env` does.
+
+**3. Host ports 443 and 80 are mapped to NodePorts, on this machine only.**
+The node container publishes `127.0.0.1:443` to container port 30443 and
+`127.0.0.1:80` to container port 30080. The nginx proxy will be exposed on those
+two NodePorts in a later phase, so the public URLs need no port number.
+`listenAddress` is `127.0.0.1`, so the ports are not reachable from the local
+network. The three public hostnames (`iam.hospital.test`, `apps.hospital.test`
+and `iam-admin.hospital.test`) resolve to `127.0.0.1` through `/etc/hosts`.
+
+**4. The namespace applies Pod Security Standards through labels.**
+`k8s/base/namespace.yaml` creates `hospital-iam` with:
+
+| Label | Value | Effect |
+|---|---|---|
+| `pod-security.kubernetes.io/enforce` | `baseline` | Pods that break the baseline (privileged containers, host namespaces, host paths and similar) are rejected |
+| `pod-security.kubernetes.io/warn` | `restricted` | A pod that falls short of `restricted` is admitted, and the API server returns a warning |
+| `pod-security.kubernetes.io/audit` | `restricted` | The same gap is recorded as an audit annotation |
+
+Each level also carries a `-version` label set to `v1.36`, so a later cluster
+upgrade cannot change what a level means. Enforcing `baseline` and only warning on
+`restricted` means every workload is written to meet `restricted` (non-root, no
+privilege escalation, all capabilities dropped, the runtime's default seccomp
+profile) and any gap is visible when the manifest is applied, without loosening the
+namespace for a workload that needs a documented exception.
+
+**5. A local certificate authority issues the TLS certificate.**
+`k8s/base/pki.yaml` builds a chain with cert-manager. The names and domains are
+fictional, and `.test` never resolves on the internet.
+
+| Object | Kind | Role |
+|---|---|---|
+| `selfsigned-bootstrap` | Issuer | Signs only the CA certificate below |
+| `hospital-ca` | Certificate | The root of trust: a self-signed CA, "Hospital IAM Local CA (fictional)", valid 8760 hours (one year), kept in Secret `hospital-ca` |
+| `hospital-ca` | Issuer | Signs leaf certificates with that CA |
+| `hospital-tls` | Certificate | The server certificate for the three public hostnames, kept in Secret `hospital-tls` |
+
+- *Lifetime and renewal:* the server certificate lasts 2160 hours (90 days) and is
+  renewed automatically 720 hours (30 days) before it expires. A short lifetime
+  with automatic renewal is the renewal story that a certificate created once by
+  hand does not have.
+- *Keys:* both certificates use ECDSA P-256. The server certificate's
+  `rotationPolicy` is `Always`, so every renewal generates a new private key.
+- *Usages:* the server certificate is limited to digital signature and server
+  authentication.
+- *Subject Alternative Names only:* the server certificate has no Common Name. Its
+  subject is empty, and the three hostnames are in the Subject Alternative Name
+  extension, which the standard requires to be marked critical when the subject is
+  empty. Current browsers and TLS libraries match hostnames against that extension,
+  not the Common Name.
+
+**6. The workstation trusts the CA, and only for TLS.**
+The CA certificate (public part only) is exported from Secret `hospital-ca` to
+`cluster-ca.pem` in the repository root, and added to the login keychain with
+`security add-trusted-cert -p ssl -r trustRoot`. The `-p ssl` option limits the
+trust to TLS server authentication, and the login keychain affects only this user
+account. `*.pem` is in `.gitignore`, so the file is never committed, and the CA's
+private key stays in the cluster Secret and is never exported.
+
+**7. One Secret per consumer, created from `.env`.**
+`scripts/create_secrets.sh` creates six Secrets, so a pod can mount only what it
+needs. Keycloak never sees the PostgreSQL superuser password, and the application
+never sees the administrator password.
+
+| Secret | Keys | Used by |
+|---|---|---|
+| `keycloak-admin` | `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | Keycloak |
+| `keycloak-db` | `KC_DB_USERNAME`, `KC_DB_PASSWORD` | Keycloak and the database initialization |
+| `postgres-superuser` | `POSTGRES_PASSWORD` | PostgreSQL |
+| `client-secrets` | `EHR_CLIENT_SECRET`, `WIKI_CLIENT_SECRET`, `DASHBOARD_CLIENT_SECRET` | Keycloak realm import and the sample applications |
+| `app-session` | `APP_SECRET_KEY` | Sample application |
+| `demo-users` | `DEMO_USER_PASSWORD` | Demo user loader |
+
+- *Validated before anything is created:* every variable must be present and
+  contain only letters, digits, `.`, `_` and `-`. If any value fails, the script
+  prints which one and creates nothing. This is the same rule that Part 2, Phase 0
+  adopted, because the shell and `kubectl` read other characters differently.
+- *Safe to repeat:* each Secret is rendered with `--dry-run=client` and applied, so
+  a second run updates the Secrets in place.
+- *Values are not printed.* The script reports each Secret's name and key count.
+- The database user name is fixed in the script (`keycloak`) and is not a secret.
+
+**8. Every cluster command names its cluster.**
+`scripts/k8s_env.sh`, sourced in each terminal, loads `versions.env` and `.env` and
+defines `k`, a function for `kubectl --context kind-hospital-iam`. The scripts use
+the same explicit context. A command therefore cannot be applied to a different
+cluster that happens to be kubectl's current context.
+
+**9. One script checks the whole phase.**
+`scripts/verify_phase2.sh` is read-only apart from the throwaway namespace used by
+the network test, and it uses server-side dry runs for the Pod Security checks, so
+no pod is created. It reports `OK`, `WARN` or `FAIL` for each of these:
+
+| Section | Checks |
+|---|---|
+| Cluster | Every node is Ready and runs the pinned Kubernetes version; host ports 443 and 80 are published by the node container |
+| Network plugin | Calico reports Available; `calico-node` is ready on every node; the IP pool is `192.168.0.0/16`; `scripts/test_netpol.sh` passes |
+| Namespace and Pod Security | The three labels hold the expected levels; a privileged pod is rejected; a plain pod is admitted with a `restricted` warning (a missing warning is reported as `WARN`) |
+| Certificates | The three cert-manager deployments are available; both certificates are Ready; the server certificate covers every name in `PUBLIC_HOSTS`; macOS trusts it (`WARN` if not, because the trust step is a workstation action) |
+| Secrets | Each of the six Secrets has exactly the expected keys, none empty |
+| Nothing leaked into Git | No `.env` value of eight or more characters appears in any file Git tracks or would commit; `.env`, `cluster-ca.pem` and `kubeconfig` are ignored |
+| Versions | kind, kubectl, Kubernetes, Calico and cert-manager, for the build log |
+
+The exit status is 1 if any check fails; warnings do not fail it.
+
+### Process
+
+All commands run from the repository root. `scripts/k8s_env.sh` is sourced in every
+new terminal, because `k` is a shell function and does not survive a restart:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+1. Create the cluster. The node reports `NotReady` until a network plugin exists:
+
+   ```bash
+   kind create cluster --config k8s/cluster/kind-config.yaml
+   k get nodes
+   docker ps --filter name=hospital-iam-control-plane --format '{{.Ports}}'
+   ```
+
+2. Install Calico and wait until every `tigerastatus` row is Available:
+
+   ```bash
+   BASE="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests"
+   k create -f "$BASE/v3_projectcalico_org.yaml"
+   k create -f "$BASE/tigera-operator.yaml"
+   k create -f "$BASE/custom-resources.yaml"
+   k get tigerastatus
+   k get nodes
+   k get ippools
+   ```
+
+3. Prove that policy is enforced:
+
+   ```bash
+   bash scripts/test_netpol.sh
+   ```
+
+4. Create the namespace and probe Pod Security with server-side dry runs:
+
+   ```bash
+   k apply -f k8s/base/namespace.yaml
+   k -n hospital-iam run pss-privileged --image="$NGINX_IMAGE" --dry-run=server \
+     --overrides='{"spec":{"containers":[{"name":"pss-privileged","image":"'"$NGINX_IMAGE"'","securityContext":{"privileged":true}}]}}'
+   k -n hospital-iam run pss-plain --image="$NGINX_IMAGE" --dry-run=server
+   ```
+
+5. Install cert-manager, then create the CA and the server certificate. The
+   certificates need cert-manager's definitions, so they come second:
+
+   ```bash
+   k apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+   k -n cert-manager wait --for=condition=Available deployment --all --timeout=240s
+   k apply -k k8s/base
+   k -n hospital-iam wait --for=condition=Ready certificate/hospital-ca certificate/hospital-tls --timeout=120s
+   ```
+
+6. Export the CA certificate and trust it on the workstation:
+
+   ```bash
+   k -n hospital-iam get secret hospital-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > cluster-ca.pem
+   security add-trusted-cert -p ssl -r trustRoot -k ~/Library/Keychains/login.keychain-db cluster-ca.pem
+   ```
+
+7. Create the Secrets, then run the full check:
+
+   ```bash
+   bash scripts/create_secrets.sh
+   bash scripts/verify_phase2.sh
+   ```
+
+### Issues encountered
+
+**Docker was not running.** `kind create cluster` stopped with "failed to get docker
+info", and `kubectl` reported "connection refused" on the API server's published
+port. A kind node is a Docker container, so every cluster command depends on the
+Docker daemon. Once Docker Desktop was running, the existing node came back with
+its configuration intact, still `NotReady` because no network plugin was installed
+yet.
+
+**Calico showed `Degraded` during its first minute.** The `apiserver` and `calico`
+rows of `tigerastatus` briefly reported "failed calling webhook ... connection
+refused" for the `calico-webhooks` service. The operator had created the resources
+before the webhook pods were listening. The messages cleared without any action, and
+all rows were Available within about three minutes. A status read in the first
+seconds is therefore not a verdict; the rows need to settle.
+
+**The password check stopped the secrets script.** `scripts/create_secrets.sh`
+refused to run because `DEMO_USER_PASSWORD` contained a character outside the
+allowed set, and it printed "Nothing was created." The value in `.env` was replaced
+with a 16-character value of letters and digits, and the script then created all six
+Secrets. This is the check working as designed: a value that the shell and `kubectl`
+would read differently is caught before it reaches the cluster.
+
+**macOS's OpenSSL does not support `-ext`.** `openssl x509 -ext subjectAltName`
+failed with "unknown option -ext" because macOS ships LibreSSL. The names are read
+with `openssl x509 -noout -text` and `grep -A1 'Subject Alternative Name'`, which is
+what `scripts/verify_phase2.sh` uses.
+
+### Observations
+
+- `security verify-cert` also prints "No extended validation result found" and
+  "Certificate Transparency (CT) status: not verified" for the server certificate.
+  Both apply to certificates from public authorities, and neither affects trust of a
+  private CA.
+- Calico's operator creates its own namespaces (`tigera-operator`, `calico-system`),
+  and cert-manager creates `cert-manager`. All three are outside `hospital-iam`, so
+  the Pod Security labels described above do not apply to them.
+- The Phase 0 limitation that binding host ports 443 and 80 could not be proven in
+  advance is resolved: the cluster was created with both ports published, so the
+  8443 and 8080 fallback in `versions.env` was not needed.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Node | One node, `hospital-iam-control-plane`, `Ready`, Kubernetes v1.36.4 |
+| Published ports | `127.0.0.1:443->30443/tcp` and `127.0.0.1:80->30080/tcp` |
+| Calico | `tigerastatus` rows `apiserver`, `calico`, `goldmane`, `ippools`, `tiers` and `whisker` all Available, none Progressing or Degraded |
+| Calico pods | All Running in `calico-system`: `calico-node`, `calico-typha`, `calico-kube-controllers`, two `calico-webhooks`, `csi-node-driver`, `goldmane`, `whisker` |
+| IP pool | `default-ipv4-ippool`, `192.168.0.0/16`, VXLAN `CrossSubnet`, IPIP `Never` |
+| Network policy test (`scripts/test_netpol.sh`) | Passed all three checks: the client reaches the server before any policy, a `deny-all-ingress` policy blocks it, and an `allow-client` rule restores access |
+| Namespace labels | `enforce=baseline`, `warn=restricted`, `audit=restricted`, each with `-version=v1.36` |
+| Privileged pod | Rejected: `violates PodSecurity "baseline:v1.36": privileged (container "pss-privileged" must not set securityContext.privileged=true)` |
+| Plain pod | Admitted (dry run) with a `restricted:v1.36` warning naming four gaps: `allowPrivilegeEscalation`, `capabilities.drop`, `runAsNonRoot` and `seccompProfile` |
+| cert-manager | Controller, webhook and cainjector deployments available; `certificates.cert-manager.io` and `issuers.cert-manager.io` definitions present |
+| Issuers and certificates | Both issuers and both certificates `Ready`; Secrets `hospital-ca` and `hospital-tls` exist |
+| Server certificate | Issuer `Hospital IAM Local CA (fictional)`; Subject Alternative Names `iam.hospital.test`, `apps.hospital.test`, `iam-admin.hospital.test`; valid 2026-12-08 to 2027-03-08 (90 days); empty subject, critical SAN extension |
+| CA certificate | Subject `Hospital IAM Local CA (fictional)`; valid 2026-12-08 to 2027-12-08 (one year) |
+| Workstation trust | `security verify-cert` for `iam.hospital.test` ends with "certificate verification successful" |
+| Secrets | `keycloak-admin`, `keycloak-db`, `postgres-superuser`, `client-secrets`, `app-session` and `demo-users` exist, each with the keys in the table above and no empty value |
+| Files kept out of Git | `cluster-ca.pem` is ignored (`*.pem`), `.env` is ignored, and neither appears in `git status` |
+| Whole-phase check (`scripts/verify_phase2.sh`) | Every check `OK` in all six sections (Cluster, Network plugin, Namespace and Pod Security, Certificates, Secrets, Nothing leaked into Git): `0 failure(s), 0 warning(s)`. The same run confirmed that no `.env` value appears in a file Git would commit and that this Mac trusts the certificate |
+| Versions reported by the check | kind v0.33.0, kubectl v1.36.1, Kubernetes v1.36.4, Tigera operator v1.44.0 (installing Calico v3.33.0), cert-manager v1.21.3 |
+
+### State at the end of Part 2, Phase 2
+
+```
+hospital-iam/
+  versions.env              adds KIND_CLUSTER_NAME and NAMESPACE
+  k8s/
+    cluster/kind-config.yaml    one node, no default CNI, host ports 443 and 80
+    base/namespace.yaml         Pod Security labels
+    base/pki.yaml               local CA and server certificate
+    base/kustomization.yaml     applies the two files above
+    overlays/local/             empty until later phases
+  scripts/
+    k8s_env.sh              loads versions and secrets, defines k
+    test_netpol.sh          proves NetworkPolicy enforcement
+    create_secrets.sh       creates the six Secrets from .env
+    verify_phase2.sh        checks everything above
+```
+
+In the cluster: the `kube-system`, `tigera-operator`, `calico-system` and
+`cert-manager` namespaces with their components, and the `hospital-iam` namespace,
+which holds two issuers, two certificates and eight Secrets (the six above plus
+`hospital-ca` and `hospital-tls`) and no running workload. The Phase 1 images are
+still only in the local Docker daemon.
+
+### Limitations
+
+- The server certificate is not yet served by anything, so the browser's lock has
+  not been observed. Trust is verified with macOS's `security verify-cert`; the
+  browser check belongs to the phase that adds the nginx proxy.
+- The CA lasts one year, and its private key exists only in the cluster Secret
+  `hospital-ca`. Deleting and recreating the cluster creates a new CA, which must
+  be exported and trusted again; the previous entry is removed with
+  `security remove-trusted-cert cluster-ca.pem`. Trust is granted on one
+  workstation only, and the certificates are for `.test` names.
+- Kubernetes Secrets are base64-encoded, not encrypted, and this cluster is not
+  configured to encrypt them at rest. That is acceptable for a local lab with fictional data; a
+  real deployment would encrypt Secrets at rest or use an external secrets manager.
+- `scripts/create_secrets.sh` passes each value to `kubectl` as an argument, so the
+  value is visible in the process list of the workstation while the command runs.
+  That is acceptable on a single-user machine and would not be on a shared one.
+- The cluster has one node and no persistent storage configured by this project. It
+  lives inside a Docker container, so it stops when Docker stops and is lost if the
+  node container is deleted.
+- Calico is pinned at v3.33.0 and does not update by itself. Security patches
+  arrive when `versions.env` is changed.
+- Whether the official PostgreSQL image can run under the `restricted` level, or
+  needs a documented exception, is decided when the database is deployed.

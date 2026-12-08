@@ -85,7 +85,9 @@ except OSError:
     print("free")' "$1"
 }
 for p in "$HOST_HTTPS_PORT" "$HOST_HTTP_PORT"; do
-  if [ "$(port_state "$p")" = "free" ]; then ok "nothing is listening on port $p"; else fail "something is already listening on port $p"; fi
+  if [ "$(port_state "$p")" = "free" ]; then ok "nothing is listening on port $p"
+  elif docker port "${KIND_CLUSTER_NAME:-hospital-iam}-control-plane" 2>/dev/null | grep -q ":${p}\$"; then ok "port $p is published by the cluster's own node container"
+  else fail "something is already listening on port $p"; fi
 done
 
 echo
