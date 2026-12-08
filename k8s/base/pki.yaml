@@ -1,0 +1,66 @@
+# A local certificate authority built with cert-manager, and one server certificate.
+#   selfsigned-bootstrap (Issuer)  signs only the CA certificate below
+#   hospital-ca (Certificate)      the root of trust: a self-signed CA, kept in Secret hospital-ca
+#   hospital-ca (Issuer)           signs leaf certificates using that CA
+#   hospital-tls (Certificate)     the server certificate for the three public hostnames,
+#                                  kept in Secret hospital-tls and renewed automatically
+# All names and domains are fictional; .test never resolves on the internet.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned-bootstrap
+  namespace: hospital-iam
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: hospital-ca
+  namespace: hospital-iam
+spec:
+  isCA: true
+  commonName: Hospital IAM Local CA (fictional)
+  secretName: hospital-ca
+  duration: 8760h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: hospital-ca
+  namespace: hospital-iam
+spec:
+  ca:
+    secretName: hospital-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: hospital-tls
+  namespace: hospital-iam
+spec:
+  secretName: hospital-tls
+  duration: 2160h
+  renewBefore: 720h
+  dnsNames:
+    - iam.hospital.test
+    - apps.hospital.test
+    - iam-admin.hospital.test
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - server auth
+  issuerRef:
+    name: hospital-ca
+    kind: Issuer
+    group: cert-manager.io
