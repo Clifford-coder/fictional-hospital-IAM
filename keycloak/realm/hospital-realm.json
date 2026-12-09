@@ -971,15 +971,15 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": true,
-      "rootUrl": "http://localhost:5050",
+      "rootUrl": "https://apps.hospital.test",
       "baseUrl": "/ehr/",
       "redirectUris": [
-        "http://localhost:5050/ehr/callback"
+        "https://apps.hospital.test/ehr/callback"
       ],
       "webOrigins": [],
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "http://localhost:5050/"
+        "post.logout.redirect.uris": "https://apps.hospital.test/"
       },
       "defaultClientScopes": [
         "basic",
@@ -1025,15 +1025,15 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": true,
-      "rootUrl": "http://localhost:5050",
+      "rootUrl": "https://apps.hospital.test",
       "baseUrl": "/wiki/",
       "redirectUris": [
-        "http://localhost:5050/wiki/callback"
+        "https://apps.hospital.test/wiki/callback"
       ],
       "webOrigins": [],
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "http://localhost:5050/"
+        "post.logout.redirect.uris": "https://apps.hospital.test/"
       },
       "defaultClientScopes": [
         "basic",
@@ -1079,15 +1079,15 @@
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": true,
-      "rootUrl": "http://localhost:5050",
+      "rootUrl": "https://apps.hospital.test",
       "baseUrl": "/dashboard/",
       "redirectUris": [
-        "http://localhost:5050/dashboard/callback"
+        "https://apps.hospital.test/dashboard/callback"
       ],
       "webOrigins": [],
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "http://localhost:5050/"
+        "post.logout.redirect.uris": "https://apps.hospital.test/"
       },
       "defaultClientScopes": [
         "basic",

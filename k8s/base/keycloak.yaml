@@ -1,0 +1,128 @@
+# Keycloak: one replica, started with the optimized image built in Part 2, Phase 1.
+#   Deployment keycloak   strategy Recreate, so two versions never run against the database
+#   Service    keycloak   the in-cluster name, port 8080 only
+# Port 9000 (health and metrics) is deliberately not in the Service: it is reachable only by
+# the kubelet's probes and by an explicit port-forward.
+# The image is built locally and loaded into the cluster. Keep the tag identical to
+# KEYCLOAK_LOCAL_IMAGE in versions.env.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: keycloak
+    app.kubernetes.io/component: identity-provider
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  replicas: 1
+  # A Keycloak upgrade migrates the database schema, so the old pod must be gone before the
+  # new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: keycloak
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: keycloak
+        app.kubernetes.io/component: identity-provider
+        app.kubernetes.io/part-of: hospital-iam
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keycloak
+          image: hospital-iam-keycloak:0.7.0
+          imagePullPolicy: IfNotPresent
+          # No command or args: the image's own start command is used (start --optimized
+          # --import-realm and the success-event option).
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          env:
+            - name: KC_DB_URL
+              value: jdbc:postgresql://postgres:5432/keycloak
+            # The public address, seen by browsers. TLS ends at the nginx proxy (Phase 4).
+            - name: KC_HOSTNAME
+              value: https://iam.hospital.test
+            - name: KC_HOSTNAME_ADMIN
+              value: https://iam-admin.hospital.test
+            # A request made through the internal name gets back token and key endpoints on
+            # that internal name, while the issuer and browser endpoints stay public.
+            - name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC
+              value: "true"
+            - name: KC_HTTP_ENABLED
+              value: "true"
+            - name: KC_PROXY_HEADERS
+              value: xforwarded
+          # Secret keys are already named as environment variables:
+          #   keycloak-db      KC_DB_USERNAME, KC_DB_PASSWORD
+          #   client-secrets   fills the ${...} placeholders in the realm file at import
+          #   keycloak-admin   KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD
+          envFrom:
+            - secretRef:
+                name: keycloak-db
+            - secretRef:
+                name: client-secrets
+            - secretRef:
+                name: keycloak-admin
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # Keycloak sizes its JVM heap from the memory limit (70 percent). A pod that is
+          # killed with reason OOMKilled needs a higher limit.
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+          # The first start creates the schema and imports the realm, so the startup probe
+          # allows five minutes. Liveness and readiness begin only after it succeeds.
+          startupProbe:
+            httpGet:
+              path: /health/started
+              port: management
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: management
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: management
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: keycloak
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: keycloak
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

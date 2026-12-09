@@ -1,0 +1,165 @@
+# PostgreSQL for Keycloak: one replica with a 5 Gi volume that outlives the pod.
+#   ConfigMap postgres-init   a script that creates the non-superuser role and the database,
+#                             run once, when the data directory is first initialized
+#   Service   postgres        the stable in-cluster name (ClusterIP, port 5432)
+#   StatefulSet postgres      the server, with its own PersistentVolumeClaim (data-postgres-0)
+# The image is pinned by digest. Keep it identical to POSTGRES_IMAGE in versions.env.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: hospital-iam
+data:
+  10-keycloak-role.sh: |
+    #!/bin/sh
+    # The superuser is "postgres" (password from Secret postgres-superuser). Keycloak never
+    # uses it: it gets its own login role, which owns only the keycloak database and has no
+    # other privilege. The name and password come from Secret keycloak-db and are passed to
+    # psql as variables, so they are quoted correctly whatever they contain.
+    set -e
+    psql -v ON_ERROR_STOP=1 \
+         -v kcuser="$KC_DB_USERNAME" -v kcpass="$KC_DB_PASSWORD" \
+         --username "$POSTGRES_USER" --dbname postgres <<'EOSQL'
+    CREATE ROLE :"kcuser" LOGIN PASSWORD :'kcpass'
+      NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+    CREATE DATABASE keycloak OWNER :"kcuser";
+    EOSQL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/component: database
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/component: database
+        app.kubernetes.io/part-of: hospital-iam
+    spec:
+      # The database needs no Kubernetes API access, so no token is mounted.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      # User 999 is the "postgres" user inside the official image. Running as that user from
+      # the start means the entrypoint never needs root, so the pod meets the "restricted"
+      # Pod Security level without an exception. fsGroup makes the volume writable for it.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            # A subdirectory of the volume: the volume's root can contain lost+found, which
+            # makes initialization fail.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-superuser
+                  key: POSTGRES_PASSWORD
+            # Used only by the init script, to create Keycloak's role.
+            - name: KC_DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-db
+                  key: KC_DB_USERNAME
+            - name: KC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-db
+                  key: KC_DB_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          # pg_isready over TCP on 127.0.0.1. During first-time initialization the entrypoint
+          # runs a temporary server that listens on a socket only, so a TCP check passes only
+          # once the real server is up, after the init script has finished.
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"]
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"]
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+            defaultMode: 0555
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/name: postgres
+          app.kubernetes.io/part-of: hospital-iam
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
