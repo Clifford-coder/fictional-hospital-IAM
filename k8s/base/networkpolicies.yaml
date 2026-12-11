@@ -1,0 +1,117 @@
+# Network isolation for the hospital-iam namespace.
+#   1. Every pod starts with no inbound connections at all (default-deny-ingress).
+#   2. Each allowed path is then opened explicitly, by pod label and port:
+#        anywhere  -> nginx       8443 and 8080  (the proxy is the only entry point)
+#        nginx     -> sample-app  5050
+#        nginx     -> keycloak    8080
+#        sample-app-> keycloak    8080           (token and key endpoints)
+#        keycloak  -> postgres    5432
+# Anything not listed is refused, including Keycloak's management port 9000, which only the
+# kubelet's probes use. Probes come from the node itself, and Calico always lets a node reach
+# the pods running on it, so no rule is needed for them. kubectl port-forward and exec are not
+# network traffic between pods and are not affected.
+# Only ingress is restricted here; egress is open (parked for hardening, see the docs).
+# Policies are additive: a connection is allowed if any policy that selects the destination pod
+# allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-nginx-from-anywhere
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nginx
+  policyTypes:
+    - Ingress
+  ingress:
+    # No "from": any source, because connections arrive through the node port from outside
+    # the cluster. Only the two ports the proxy listens on are open.
+    - ports:
+        - protocol: TCP
+          port: 8443
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-app-from-nginx
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nginx
+      ports:
+        - protocol: TCP
+          port: 5050
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-keycloak-from-nginx-and-app
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: keycloak
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nginx
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sample-app
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-from-keycloak
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keycloak
+      ports:
+        - protocol: TCP
+          port: 5432

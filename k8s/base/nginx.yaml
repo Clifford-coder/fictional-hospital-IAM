@@ -1,0 +1,343 @@
+# The reverse proxy: the only component reachable from outside the cluster, and the place
+# where TLS ends.
+#   ConfigMap nginx-conf         the server configuration (three public names)
+#   ConfigMap nginx-admin-allow  the addresses allowed to use the admin name, kept apart so it
+#                                can be changed without touching the rest of the configuration
+#   Deployment nginx             unprivileged nginx; certificate from Secret hospital-tls
+#   Service    nginx             NodePort 30443 (HTTPS) and 30080 (HTTP redirect); kind maps
+#                                them to host ports 443 and 80 (k8s/cluster/kind-config.yaml)
+# Keep the image identical to NGINX_IMAGE in versions.env.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-conf
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: nginx
+    app.kubernetes.io/part-of: hospital-iam
+data:
+  # Replaces the image's nginx.conf so that the logging is entirely ours (the image's file logs
+  # the full request line, query string included). Paths follow the unprivileged image: the pid
+  # file and temporary files live in /tmp, and /var/log/nginx/*.log are links to stdout/stderr.
+  nginx.conf: |
+    worker_processes auto;
+    error_log /var/log/nginx/error.log notice;
+    pid /tmp/nginx.pid;
+
+    events {
+      worker_connections 1024;
+    }
+
+    http {
+      include /etc/nginx/mime.types;
+      default_type application/octet-stream;
+      sendfile on;
+      keepalive_timeout 65;
+
+      proxy_temp_path /tmp/proxy_temp;
+      client_body_temp_path /tmp/client_temp;
+      fastcgi_temp_path /tmp/fastcgi_temp;
+      uwsgi_temp_path /tmp/uwsgi_temp;
+      scgi_temp_path /tmp/scgi_temp;
+
+      include /etc/nginx/conf.d/*.conf;
+    }
+
+  hospital.conf: |
+    # Included inside the http block of nginx.conf.
+
+    server_tokens off;
+
+    # Keycloak answers with large headers (cookies, long redirect URLs); the default 4k/8k
+    # proxy buffers produce "502 Bad Gateway" during sign-in.
+    proxy_buffer_size 128k;
+    proxy_buffers 4 256k;
+    proxy_busy_buffers_size 256k;
+
+    # The request log leaves out the query string on purpose: it carries one-time
+    # authorization codes (/callback?code=...) and the ID token of a sign-out request
+    # (id_token_hint). The log goes to stdout, where kubectl logs reads it. $remote_addr is the address nginx sees; it is also what is passed on to
+    # Keycloak and what appears in Keycloak's audit events.
+    log_format hospital '$time_iso8601 $remote_addr "$host" "$request_method $uri" '
+                        '$status $body_bytes_sent $request_time "$http_user_agent"';
+    access_log /var/log/nginx/access.log hospital;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    upstream keycloak_backend {
+      server keycloak:8080;
+      keepalive 16;
+    }
+    upstream app_backend {
+      server sample-app:5050;
+      keepalive 16;
+    }
+
+    # --- Plain HTTP (container port 8080) -------------------------------------------------
+    # Unknown host names get no answer. The three public names are redirected to HTTPS.
+    # /healthz is for the kubelet's probes only: probes arrive with the pod address as the
+    # host name, which lands here.
+    server {
+      listen 8080 default_server;
+      server_name _;
+      location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+      }
+      location / {
+        return 444;
+      }
+    }
+    server {
+      listen 8080;
+      server_name iam.hospital.test apps.hospital.test iam-admin.hospital.test;
+      return 301 https://$host$request_uri;
+    }
+
+    # --- HTTPS (container port 8443) ------------------------------------------------------
+    # A request for any other name is refused during the TLS handshake.
+    server {
+      listen 8443 ssl default_server;
+      http2 on;
+      server_name _;
+      ssl_reject_handshake on;
+    }
+
+    # Keycloak under its public name: sign-in pages and the OpenID Connect endpoints.
+    # The administration console, the admin REST API and the master realm exist only under the
+    # admin name below.
+    server {
+      listen 8443 ssl;
+      http2 on;
+      server_name iam.hospital.test;
+      ssl_certificate     /etc/nginx/tls/tls.crt;
+      ssl_certificate_key /etc/nginx/tls/tls.key;
+
+      # Keycloak sends its own Strict-Transport-Security header; hide it so that exactly one
+      # (nginx's) reaches the browser.
+      proxy_hide_header Strict-Transport-Security;
+      add_header Strict-Transport-Security "max-age=31536000" always;
+
+      location ~ ^/admin(/|$) {
+        return 404;
+      }
+      location ~ ^/realms/master(/|$) {
+        return 404;
+      }
+      location / {
+        include /etc/nginx/proxy-params.conf;
+        proxy_pass http://keycloak_backend;
+      }
+    }
+
+    # The administration console: Keycloak under the admin name, for allowed addresses only.
+    server {
+      listen 8443 ssl;
+      http2 on;
+      server_name iam-admin.hospital.test;
+      ssl_certificate     /etc/nginx/tls/tls.crt;
+      ssl_certificate_key /etc/nginx/tls/tls.key;
+
+      include /etc/nginx/admin-allow/allow.conf;
+      deny all;
+
+      proxy_hide_header Strict-Transport-Security;
+      add_header Strict-Transport-Security "max-age=31536000" always;
+
+      location / {
+        include /etc/nginx/proxy-params.conf;
+        proxy_pass http://keycloak_backend;
+      }
+    }
+
+    # The sample applications.
+    server {
+      listen 8443 ssl;
+      http2 on;
+      server_name apps.hospital.test;
+      ssl_certificate     /etc/nginx/tls/tls.crt;
+      ssl_certificate_key /etc/nginx/tls/tls.key;
+
+      add_header Strict-Transport-Security "max-age=31536000" always;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header Referrer-Policy "no-referrer" always;
+      add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'" always;
+
+      location / {
+        include /etc/nginx/proxy-params.conf;
+        proxy_pass http://app_backend;
+      }
+    }
+
+  # Shared proxy settings. X-Forwarded-For is set to the address nginx saw, not appended to
+  # whatever the client sent, so a client cannot choose the address Keycloak records.
+  proxy-params.conf: |
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port 443;
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-admin-allow
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: nginx
+    app.kubernetes.io/part-of: hospital-iam
+data:
+  # Addresses allowed to reach https://iam-admin.hospital.test. Everything else gets 403.
+  # 172.16.0.0/12 is the range Docker assigns to its networks, which is where a connection
+  # from the workstation appears to come from; pod addresses (192.168.0.0/16) are outside it.
+  # In a real deployment this is the hospital's administrative network.
+  allow.conf: |
+    allow 127.0.0.1;
+    allow 172.16.0.0/12;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: nginx
+    app.kubernetes.io/component: reverse-proxy
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nginx
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nginx
+        app.kubernetes.io/component: reverse-proxy
+        app.kubernetes.io/part-of: hospital-iam
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        # Lets the unprivileged user read the certificate's private key (mode 0440 below).
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+          ports:
+            - name: https
+              containerPort: 8443
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # The configuration replaces the image's nginx.conf and its conf.d directory (and
+          # with it default.conf). /tmp holds nginx's pid file and temporary files.
+          volumeMounts:
+            - name: main-conf
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: main-conf
+              mountPath: /etc/nginx/proxy-params.conf
+              subPath: proxy-params.conf
+              readOnly: true
+            - name: site-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: admin-allow
+              mountPath: /etc/nginx/admin-allow
+              readOnly: true
+            - name: tls
+              mountPath: /etc/nginx/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        # Two views of the same ConfigMap: conf.d must hold only the site file, because nginx
+        # includes every *.conf in it.
+        - name: main-conf
+          configMap:
+            name: nginx-conf
+            items:
+              - key: nginx.conf
+                path: nginx.conf
+              - key: proxy-params.conf
+                path: proxy-params.conf
+        - name: site-conf
+          configMap:
+            name: nginx-conf
+            items:
+              - key: hospital.conf
+                path: hospital.conf
+        - name: admin-allow
+          configMap:
+            name: nginx-admin-allow
+        - name: tls
+          secret:
+            secretName: hospital-tls
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: nginx
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  type: NodePort
+  # Local keeps the connecting address instead of replacing it with the node's, so the proxy
+  # (and through it Keycloak's audit log) sees where the connection really came from.
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: nginx
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+      nodePort: 30443
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: 30080

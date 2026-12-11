@@ -5,3 +5,6 @@ resources:
   - pki.yaml
   - postgres.yaml
   - keycloak.yaml
+  - app.yaml
+  - nginx.yaml
+  - networkpolicies.yaml

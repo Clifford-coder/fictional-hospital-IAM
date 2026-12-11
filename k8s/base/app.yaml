@@ -1,0 +1,122 @@
+# The sample application: one Flask program that plays the EHR, the wiki and the scheduling
+# dashboard under /ehr, /wiki and /dashboard (three OpenID Connect clients of Keycloak).
+#   Deployment sample-app   one replica; login sessions live in the process's memory
+#   Service    sample-app   ClusterIP 5050; only the nginx proxy is allowed to reach it
+#                           (k8s/base/networkpolicies.yaml)
+# The image is built locally and loaded into the cluster. Keep the tag identical to
+# APP_LOCAL_IMAGE in versions.env.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sample-app
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: sample-app
+    app.kubernetes.io/component: application
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  replicas: 1
+  # The in-memory login sessions cannot be shared, so two pods would sign people out at random
+  # and a surge pod would briefly run beside the old one. Replace the pod, never overlap it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sample-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sample-app
+        app.kubernetes.io/component: application
+        app.kubernetes.io/part-of: hospital-iam
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sample-app
+          image: hospital-iam-app:0.6.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 5050
+          env:
+            # The address browsers use: it sets the redirect URI sent to Keycloak and makes
+            # the session cookie Secure.
+            - name: APP_BASE_URL
+              value: https://apps.hospital.test
+            # The issuer the tokens carry (the public name).
+            - name: KEYCLOAK_ISSUER
+              value: https://iam.hospital.test/realms/hospital
+            # Where the application itself fetches the discovery document and later the token
+            # and key endpoints: Keycloak's in-cluster address, over plain HTTP, so the
+            # application needs neither the public name nor the local CA.
+            - name: KEYCLOAK_DISCOVERY_URL
+              value: http://keycloak:8080/realms/hospital/.well-known/openid-configuration
+            # One proxy (nginx) in front: trust exactly one hop of X-Forwarded-* headers.
+            - name: PROXY_HOPS
+              value: "1"
+          # Secret keys are already named as environment variables:
+          #   client-secrets  EHR_CLIENT_SECRET, WIKI_CLIENT_SECRET, DASHBOARD_CLIENT_SECRET
+          #   app-session     APP_SECRET_KEY
+          envFrom:
+            - secretRef:
+                name: client-secrets
+            - secretRef:
+                name: app-session
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # gunicorn keeps its worker heartbeat files in /dev/shm (the image's start command);
+          # /tmp is a scratch directory for anything else a library writes.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: sample-app
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sample-app
+  ports:
+    - name: http
+      port: 5050
+      targetPort: http
