@@ -1579,3 +1579,302 @@ still only in the local Docker daemon.
   arrive when `versions.env` is changed.
 - Whether the official PostgreSQL image can run under the `restricted` level, or
   needs a documented exception, is decided when the database is deployed.
+
+---
+
+## Part 2, Phase 3: PostgreSQL and Keycloak on Kubernetes
+
+### Goal
+
+Run the identity database and Keycloak as two separate workloads in the cluster, with
+data that survives pod restarts and the hospital realm imported on first start. The
+sample applications, the nginx proxy and the network policies come in the next phase.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-08 |
+| Cluster | As built in Part 2, Phase 2 (Kubernetes v1.36.4, Calico v3.33.0) |
+| Keycloak | 26.7.4, image `hospital-iam-keycloak:0.7.0` (built locally, loaded into the node) |
+| PostgreSQL | 17.12, pinned by digest (`POSTGRES_IMAGE` in `versions.env`) |
+| Workloads | StatefulSet `postgres`, Deployment `keycloak`, both in namespace `hospital-iam` |
+
+### Decisions
+
+**1. PostgreSQL is a StatefulSet with its own volume.**
+`k8s/base/postgres.yaml` defines a ConfigMap, a Service and a StatefulSet.
+
+- *One replica, one 5 Gi claim.* `volumeClaimTemplates` creates `data-postgres-0`
+  from the cluster's default StorageClass. The claim outlives the pod, so a deleted
+  pod comes back to the same data.
+- *`PGDATA` is a subdirectory of the volume* (`/var/lib/postgresql/data/pgdata`). The
+  root of a volume can contain a `lost+found` directory, which makes initialization
+  fail.
+- *A ClusterIP Service named `postgres`* gives Keycloak a stable name and port 5432.
+- *Resources:* requests of 100m CPU and 256 Mi, limits of 500m CPU and 512 Mi.
+- *Probes:* `pg_isready` against `127.0.0.1` over TCP, for startup, readiness and
+  liveness. During first-time initialization the image runs a temporary server that
+  listens on a socket only, so a TCP check passes only when the real server is up,
+  after the init script has finished.
+
+**2. Keycloak gets its own database role, not the superuser.**
+The server's superuser is `postgres`, with its password from Secret
+`postgres-superuser`. Keycloak never uses it. A script in ConfigMap `postgres-init`
+(`10-keycloak-role.sh`) runs once, when the data directory is first initialized, and
+creates:
+
+- a login role named by `KC_DB_USERNAME` with the password from `KC_DB_PASSWORD`
+  (both from Secret `keycloak-db`), with `NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION`, and
+- the database `keycloak`, owned by that role.
+
+The role name and password are passed to `psql` as variables and quoted by `psql`,
+so they are handled correctly whatever they contain. Because the script runs only
+when the data directory is new, changing `KEYCLOAK_DB_PASSWORD` later does not change
+the role's password; that is listed under limitations.
+
+**3. Both workloads meet the `restricted` Pod Security level without an exception.**
+An exception for the official PostgreSQL image would have had to name the exact setting
+and the reason, and none was needed.
+
+- PostgreSQL runs as user 999, the `postgres` user inside the image, from the start.
+  The image's entrypoint therefore never needs root. `fsGroup: 999` makes the volume
+  writable for that user.
+- Keycloak runs as user 1000, the image's own user.
+- Both pods set `runAsNonRoot`, the runtime's default seccomp profile,
+  `allowPrivilegeEscalation: false` and all capabilities dropped, and neither mounts a
+  Kubernetes API token (`automountServiceAccountToken: false`), because neither calls
+  the API.
+- Root filesystems are not read-only. That is listed under limitations.
+
+**4. Keycloak is one replica, and a new version never overlaps an old one.**
+`k8s/base/keycloak.yaml` defines a Deployment and a Service.
+
+- *Strategy `Recreate`.* A new Keycloak version migrates the database schema on its
+  first start, so two versions must never run against the database at once. The
+  old pod is removed before the new one starts.
+- *The image's own start command is used* (`start --optimized --import-realm` and the
+  success-event option). The manifest sets no command or arguments, so the image
+  stays generic and all configuration is supplied at runtime.
+- *The image is local.* `hospital-iam-keycloak:0.7.0` is built on the workstation and
+  loaded into the node with `kind load docker-image`. Its pull policy is
+  `IfNotPresent`, so the node never tries to pull it from a registry.
+- *Resources:* requests of 500m CPU and 1 Gi, limits of 2 CPU and 1536 Mi. Keycloak
+  sizes its Java heap from the memory limit, so a container killed with the reason
+  `OOMKilled` needs a higher limit; `scripts/verify_phase3.sh` reports it.
+
+**5. Keycloak is configured entirely through its environment.**
+
+| Setting | Source | Purpose |
+|---|---|---|
+| `KC_DB_URL` | Manifest | `jdbc:postgresql://postgres:5432/keycloak`, the Service name |
+| `KC_DB_USERNAME`, `KC_DB_PASSWORD` | Secret `keycloak-db` | The non-superuser role |
+| `KC_HOSTNAME` | Manifest | `https://iam.hospital.test`, the public address that browsers see |
+| `KC_HOSTNAME_ADMIN` | Manifest | `https://iam-admin.hospital.test`, the admin console's own hostname |
+| `KC_HOSTNAME_BACKCHANNEL_DYNAMIC` | Manifest | A request made through an internal name gets token and key endpoints on that name, while the issuer and browser endpoints stay public |
+| `KC_HTTP_ENABLED` | Manifest | `true`: TLS ends at the nginx proxy, so Keycloak serves plain HTTP inside the cluster |
+| `KC_PROXY_HEADERS` | Manifest | `xforwarded`: Keycloak trusts the proxy's `X-Forwarded-*` headers |
+| `EHR_CLIENT_SECRET`, `WIKI_CLIENT_SECRET`, `DASHBOARD_CLIENT_SECRET` | Secret `client-secrets` | Fill the `${...}` placeholders in the realm file at import |
+| `KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD` | Secret `keycloak-admin` | The bootstrap administrator, created on the first start |
+
+The Secrets are mounted with `envFrom`; each Secret's keys are already named as the
+environment variables. Trusting `X-Forwarded-*` headers is safe only if nothing but
+the proxy can reach Keycloak, which is what the network policies of the next phase
+enforce. Until then, any pod in the cluster can reach it.
+
+**6. Probes use the management port, and the Service does not expose it.**
+Keycloak serves `/health/started`, `/health/ready` and `/health/live` on port 9000.
+
+- The startup probe allows five minutes (60 checks, 5 seconds apart), because the
+  first start creates the schema and imports the realm. Liveness and readiness begin
+  only after it succeeds, so Kubernetes does not restart the pod mid-import.
+- Service `keycloak` exposes port 8080 only. Port 9000 is reachable by the kubelet's
+  probes and by an explicit `kubectl port-forward`, and is never to be exposed
+  through the proxy.
+
+**7. The realm's clients are registered for HTTPS.**
+`seed_clients.py --base-url https://apps.hospital.test` rewrote the three clients, so
+the redirect address of each is exactly `https://apps.hospital.test/<app>/callback`,
+and the root and post-logout addresses are on the same host. Nothing else in the
+realm file changed: nine lines were replaced, three per client. The realm file is
+baked into the image, so the change produced a new tag, `0.7.0`.
+
+**8. The realm import is a bootstrap step, and later changes are made another way.**
+Keycloak imports the realm file only when the realm does not exist. On any later
+start it logs that the realm already exists and skips the import. Rebuilding the
+image with an edited realm file therefore changes nothing in a running system. Changes
+to a live realm follow this policy:
+
+- *Day-to-day changes* (a role mapping, a policy value, a client setting) are made in
+  the Keycloak admin console by an authorized administrator. Each change is recorded
+  in the admin events.
+- *The file in Git is kept in step* by exporting the live realm on a schedule and
+  reviewing the difference. The file describes what a new environment starts with; the
+  running realm is the authority for an existing one.
+- *Deleting the realm and importing it again* is reserved for non-production
+  environments, because it destroys the users, group memberships and authenticator
+  enrollments.
+
+**9. Demo users are loaded after Keycloak is ready, as in Part 2, Phase 1.**
+`keycloak/demo/load_demo_users.py` runs on the workstation against a port-forward
+(`KEYCLOAK_URL=http://localhost:18080`). The admin REST API works through `localhost`
+even though the public hostname is fixed, because the issuer is the configured
+public address whatever address the request used. The admin console does not: with an
+admin hostname set, it redirects to `iam-admin.hospital.test`, which the proxy serves
+in the next phase.
+
+**10. Two scripts check the phase.**
+
+- `scripts/test_restart_persistence.sh [postgres|keycloak|all]` deletes a pod and
+  checks that data written beforehand is still there when the replacement is Ready.
+  For PostgreSQL it writes a row to a scratch database; for Keycloak it creates a
+  scratch user through the admin API. Scratch objects are removed at the end.
+- `scripts/verify_phase3.sh` is read-only and runs these checks:
+
+| Section | Checks |
+|---|---|
+| Manifests and pinned images | Both images match `versions.env`; a server-side dry run of both manifests produces no `restricted` Pod Security warning |
+| PostgreSQL | StatefulSet ready; claim `Bound` at 5Gi; ClusterIP Service on 5432; role `keycloak` has no superuser, create-database, create-role or replication right; the database is owned by that role; resource limits set |
+| Keycloak workload | Strategy `Recreate`, 1/1 ready; Service exposes only 8080; no restart and no `OOMKilled`; the node holds the image; no "Updating the configuration" message in the log; the realm import message |
+| Through a temporary port-forward | The three health endpoints report UP; the discovery document's issuer is `https://iam.hospital.test/realms/hospital`; the administrator signs in; the six roles, six groups and three clients exist; each client's redirect address is the HTTPS one; each group carries exactly one hospital role; every loaded demo user's effective roles and enabled state match their group; the only role connected to the `keycloak` database is `keycloak` |
+
+### Process
+
+All commands run from the repository root, with `. scripts/k8s_env.sh` sourced in each
+terminal (Part 2, Phase 2).
+
+1. Register the clients for HTTPS and build and load the image:
+
+   ```bash
+   python3 keycloak/scripts/seed_clients.py keycloak/realm/hospital-realm.json --base-url https://apps.hospital.test
+   docker build -t "$KEYCLOAK_LOCAL_IMAGE" ./keycloak
+   kind load docker-image "$KEYCLOAK_LOCAL_IMAGE" --name "$KIND_CLUSTER_NAME"
+   ```
+
+   If Docker's image store prevents `kind load docker-image` from working, the image is
+   saved with `docker save --platform linux/arm64 -o /tmp/kc.tar "$KEYCLOAK_LOCAL_IMAGE"`
+   and loaded with `kind load image-archive /tmp/kc.tar --name "$KIND_CLUSTER_NAME"`.
+
+2. Deploy PostgreSQL and check its restart behavior before Keycloak exists:
+
+   ```bash
+   k apply -f k8s/base/postgres.yaml
+   k -n hospital-iam rollout status statefulset/postgres --timeout=240s
+   bash scripts/test_restart_persistence.sh postgres
+   ```
+
+3. Deploy Keycloak and watch the first start:
+
+   ```bash
+   k apply -f k8s/base/keycloak.yaml
+   k -n hospital-iam rollout status deployment/keycloak --timeout=420s
+   k -n hospital-iam logs deploy/keycloak --tail=-1 | grep -E "Updating the configuration|Initializing database schema|Realm 'hospital' imported"
+   ```
+
+4. Reach Keycloak without the proxy through a port-forward, which stays open in a
+   second terminal and has to be started again whenever the pod is replaced:
+
+   ```bash
+   k -n hospital-iam port-forward deploy/keycloak 18080:8080 19000:9000
+   ```
+
+5. Load the demo users, then run the restart test and the check:
+
+   ```bash
+   set -a; . ./.env; set +a
+   KEYCLOAK_URL=http://localhost:18080 python3 keycloak/demo/load_demo_users.py
+   bash scripts/test_restart_persistence.sh keycloak
+   bash scripts/verify_phase3.sh
+   ```
+
+The realm-import behavior (decision 8) was checked with a throwaway copy of the
+`keycloak/` directory whose realm file had a changed `displayName`. It was built as a
+separate tag, set on the Deployment, observed, and then replaced by the real image and
+removed. The repository was not touched.
+
+### Issues encountered
+
+**A port-forward does not follow a replaced pod.** `kubectl port-forward deploy/keycloak`
+attaches to the one pod that exists when it starts. After the Deployment replaced that
+pod, the forward was left pointing at a pod that no longer existed, and requests to its
+local ports returned no response at all (HTTP status 000). The forward has to be stopped
+and started again after every pod replacement. `scripts/test_restart_persistence.sh` and
+`scripts/verify_phase3.sh` start their own forwards, on different local ports from the
+interactive one, for that reason.
+
+### Observations
+
+- The realm file in the image changed and the realm did not. After the Deployment ran an
+  image whose realm file carried a different display name, the live realm still reported
+  `Hospital IAM (Fictional)`, and the log read `Realm 'hospital' already exists. Import
+  skipped`.
+- Keycloak's first start performs the schema creation and the import; the log shows
+  `Initializing database schema` and `Realm 'hospital' imported`, and does not show
+  "Updating the configuration", which is how an implicit rebuild would appear.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Manifests and `versions.env` | Both workload images match the pinned values; a server-side dry run of both manifests produced no Pod Security warning |
+| PostgreSQL workload | StatefulSet ready (1/1); claim `data-postgres-0` `Bound`, 5Gi; Service is a ClusterIP on 5432; memory limit 512 Mi |
+| Database role | `keycloak` is not a superuser and cannot create databases or roles or replicate; database `keycloak` is owned by it; it is the only role connected to that database |
+| PostgreSQL pod deleted | A replacement pod became Ready on its own, and a row written to a scratch database beforehand was present afterward |
+| Keycloak workload | Strategy `Recreate`, 1/1 ready; Service exposes port 8080 only; no container restart; the node holds `hospital-iam-keycloak:0.7.0`; no rebuild at start |
+| Health endpoints (management port 9000) | `/health/started`, `/health/ready` and `/health/live` all report UP |
+| Discovery document | Issuer `https://iam.hospital.test/realms/hospital` |
+| Realm contents | Six roles (`nurse`, `physician`, `scheduler`, `report-analyst`, `compliance-auditor`, `it-admin`), six groups and three clients; every client's redirect address is `https://apps.hospital.test/<app>/callback`; each group carries exactly one hospital role |
+| Administrator | Signs in through the port-forward with the values from `.env` |
+| Realm import after day one | An image with a changed realm file did not change the live realm; the log reports the import as skipped |
+| Demo users | Nine created; effective roles and enabled state of all nine match their groups (`former.employee` is disabled) |
+| Keycloak pod deleted | `scripts/test_restart_persistence.sh keycloak`: five checks passed. A replacement pod became Ready on its own and a scratch user created beforehand was still there |
+| Whole-phase check (`scripts/verify_phase3.sh`) | Every check `OK`: `0 failure(s), 0 warning(s)` |
+
+### State at the end of Part 2, Phase 3
+
+```
+hospital-iam/
+  versions.env              adds KEYCLOAK_LOCAL_IMAGE
+  keycloak/realm/hospital-realm.json   clients registered for https://apps.hospital.test
+  k8s/base/
+    postgres.yaml           ConfigMap postgres-init, Service and StatefulSet postgres
+    keycloak.yaml           Deployment and Service keycloak
+    kustomization.yaml      now lists all four manifests
+  scripts/
+    test_restart_persistence.sh
+    verify_phase3.sh
+```
+
+In the cluster, the `hospital-iam` namespace now also holds the StatefulSet `postgres`
+with its volume claim `data-postgres-0`, the Deployment `keycloak`, their Services, the
+ConfigMap `postgres-init`, and the `hospital` realm with its nine fictional users. The
+sample application and the nginx proxy are not deployed.
+
+### Limitations
+
+- Nothing restricts which pods can reach PostgreSQL or Keycloak. Keycloak trusts
+  `X-Forwarded-*` headers, which is safe only when the proxy is the sole way in. Network
+  policies, and tests that prove them, come in the next phase.
+- Traffic inside the cluster is plain HTTP and plain PostgreSQL protocol. TLS ends at the
+  proxy, and the gap for pod-to-pod traffic belongs in the requirements mapping.
+- The admin console is not reachable until the proxy serves `iam-admin.hospital.test`.
+  Until then the admin REST API through a port-forward is the only administrative path.
+- The database role's password is set once, when the volume is first initialized.
+  Changing `KEYCLOAK_DB_PASSWORD` afterward requires changing the role's password inside
+  the database or recreating the volume, which destroys the data.
+- Inside the PostgreSQL pod, local connections are trusted without a password, so anyone
+  who can run `kubectl exec` into `postgres-0` has full database access. Who may exec is
+  decided by the cluster roles of the hardening phase.
+- Neither workload has a read-only root filesystem. Both pods drop all capabilities and
+  run as non-root, and tightening the filesystems is left to the hardening phase.
+- The identity data lives on a volume on the node's disk, in the same failure domain as
+  the node, and nothing backs it up yet. Backup and restore come in Phase 5.
+- Both workloads run one replica, so a pod restart is a brief outage of sign-in or of the
+  database.
+- Keycloak creates the bootstrap administrator only when no administrator exists, that
+  is, on the first start. A later change to `KC_BOOTSTRAP_ADMIN_PASSWORD` in the Secret
+  does not change the existing account.
+- The realm file now registers HTTPS addresses for the sample applications, so the
+  container flow of Part 2, Phase 1, which serves them at `http://localhost:5050`, no
+  longer matches it (see the README).

@@ -4,8 +4,9 @@ A step-by-step walkthrough for trying out the project without reading the build
 process. Everything here uses fictional users and data. It describes the system as
 run on branch `part2` (README, "Running the Phase 1 images"). The single-container
 Part 1 system is on the `part1-complete` tag. The Kubernetes cluster foundation
-(Part 2, Phase 2) is checked separately, in the last section; it does not need the
-containers described here.
+(Part 2, Phase 2) and the PostgreSQL and Keycloak deployment (Part 2, Phase 3) are
+checked separately, in the last two sections; they do not need the containers described
+here.
 
 ## Before you begin
 
@@ -342,3 +343,130 @@ done
 | `unknown option -ext` from `openssl` | macOS ships LibreSSL. Use `openssl x509 -noout -text` and `grep`, as in test E |
 | `security verify-cert` reports the certificate as untrusted | The trust step was not completed or the prompt was dismissed. Repeat the `security add-trusted-cert` command from the README. After the cluster is recreated, the new CA must be trusted again |
 | `preflight.sh` reports something listening on port 443 or 80 | Another program holds the port. The cluster's own node container is accepted and reported as such |
+
+## Checking PostgreSQL and Keycloak on the cluster (Part 2, Phase 3)
+
+These checks cover the workloads deployed in the README section "Deploying PostgreSQL
+and Keycloak". They need the cluster foundation (previous section) and use the
+fictional demo users that `load_demo_users.py` created in the cluster's Keycloak. The
+Phase 1 containers are not needed. Every terminal needs the shortcut loaded first:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+Tests F and G reach Keycloak through a port-forward, which stays open in a second
+terminal. It is bound to one pod, so it must be started again whenever the pod is
+replaced:
+
+```bash
+k -n hospital-iam port-forward deploy/keycloak 18080:8080 19000:9000
+```
+
+### Everything at once
+
+```bash
+bash scripts/verify_phase3.sh
+```
+
+**Expect:** `[ OK ]` lines in the sections Manifests and pinned images, PostgreSQL,
+Keycloak workload and Keycloak through a temporary port-forward, and a last line of
+`0 failure(s)`. The script starts its own port-forward on other local ports, so it can run
+while the one above is open. A `[WARN]` line is not a failure; it names a point to look at,
+such as a container restart or an image that could not be confirmed on the node.
+
+### Restart tests
+
+**A. PostgreSQL keeps its data when its pod is deleted.**
+
+```bash
+bash scripts/test_restart_persistence.sh postgres
+```
+
+**Expect:** four `[ OK ]` lines (a row is written to a scratch database; a replacement pod
+becomes Ready on its own; the row is still there; the scratch database is removed) and
+`4 passed, 0 failed.`
+
+**B. Keycloak keeps its data when its pod is deleted.**
+
+```bash
+bash scripts/test_restart_persistence.sh keycloak
+```
+
+**Expect:** five `[ OK ]` lines (port-forward works; a scratch user is created in the
+hospital realm; a replacement pod becomes Ready on its own; the user is still there; the
+user is removed) and `5 passed, 0 failed.` This takes one to three minutes. Run it with
+`all` instead to do both tests in order.
+
+### One part at a time
+
+**C. The workloads and the volume.**
+
+```bash
+k -n hospital-iam get pods,pvc,svc
+```
+
+**Expect:** `postgres-0` and the `keycloak` pod are `1/1 Running`; the claim
+`data-postgres-0` is `Bound` at 5Gi; Service `postgres` exposes 5432 and Service
+`keycloak` exposes 8080 only.
+
+**D. Keycloak's database account.**
+
+```bash
+k -n hospital-iam exec postgres-0 -- psql -U postgres -c '\du keycloak' -c '\l keycloak'
+```
+
+**Expect:** the role `keycloak` has no attributes (no Superuser, Create role or Create DB),
+and the database `keycloak` is owned by `keycloak`.
+
+**E. Pod Security.**
+
+```bash
+k apply --dry-run=server -f k8s/base/postgres.yaml -f k8s/base/keycloak.yaml
+```
+
+**Expect:** each resource reported as `configured` or `unchanged` (server dry run) and no
+line containing `would violate PodSecurity`.
+
+**F. Health endpoints** (port-forward open):
+
+```bash
+for h in started ready live; do curl -s http://localhost:19000/health/$h | grep status; done
+```
+
+**Expect:** `"status": "UP"` three times. Port 9000 is not in the Service; confirm with
+`k -n hospital-iam get svc keycloak`, which lists 8080 only.
+
+**G. The discovery document** (port-forward open):
+
+```bash
+curl -s http://localhost:18080/realms/hospital/.well-known/openid-configuration | python3 -m json.tool | grep -E '"(issuer|authorization_endpoint|token_endpoint|jwks_uri)"'
+curl -s -H 'Host: keycloak:8080' http://localhost:18080/realms/hospital/.well-known/openid-configuration | python3 -m json.tool | grep -E '"(issuer|authorization_endpoint|token_endpoint|jwks_uri)"'
+```
+
+**Expect:** in both outputs the `issuer` and `authorization_endpoint` are on
+`https://iam.hospital.test`. The `token_endpoint` and `jwks_uri` use the address of the
+request: `localhost:18080` in the first output, `keycloak:8080` in the second, which is
+how an application inside the cluster will see them.
+
+**H. The realm import happens once.** After any restart of the Keycloak pod:
+
+```bash
+k -n hospital-iam logs deploy/keycloak --tail=-1 | grep "Realm 'hospital'"
+```
+
+**Expect:** `Realm 'hospital' already exists. Import skipped`. A pod that started against an
+empty database shows `Realm 'hospital' imported` instead.
+
+### Troubleshooting PostgreSQL and Keycloak
+
+| Symptom | Cause and fix |
+|---|---|
+| The Keycloak pod is `ErrImagePull` or `ImagePullBackOff` | The image is not on the node. Load it again with `kind load docker-image "$KEYCLOAK_LOCAL_IMAGE" --name "$KIND_CLUSTER_NAME"`, or with the archive method in the README |
+| `curl` to `localhost:18080` or `19000` returns nothing (HTTP status 000) | The port-forward is not running or is bound to a replaced pod. Stop it and start it again |
+| The Keycloak pod restarts with `Failed to obtain JDBC connection` or an authentication error | PostgreSQL is not Ready, or `KEYCLOAK_DB_PASSWORD` in `.env` was changed after PostgreSQL first started. The role is created once, so the password in the database does not follow `.env` |
+| `verify_phase3.sh` reports `OOMKilled` | Keycloak's memory limit in `k8s/base/keycloak.yaml` is too low for its heap |
+| The administrator sign-in is refused (HTTP 401) | The values in `.env` differ from those in Secret `keycloak-admin`, or the bootstrap administrator was created earlier with other values |
+| The admin console in a browser redirects to `iam-admin.hospital.test` | Expected until the proxy serves that hostname. Use the admin REST API through the port-forward |
+| Edited `hospital-realm.json` but the running realm did not change | Expected: the realm is imported only when it does not exist (test H) |
+| `load_demo_users.py` cannot reach Keycloak | Set `KEYCLOAK_URL=http://localhost:18080` and keep the port-forward open |

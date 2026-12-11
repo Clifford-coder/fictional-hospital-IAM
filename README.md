@@ -39,11 +39,13 @@ roles.
 | Part 2, Phase 0: pinned versions, realm aligned with the documents, workstation checks | Complete |
 | Part 2, Phase 1: optimized Keycloak image, containerized sample app, demo users separated from the realm | Complete |
 | Part 2, Phase 2: kind cluster with an enforcing network plugin, Pod Security labels, local certificate authority, Secrets | Complete |
-| Part 2, later phases: database, Keycloak on Kubernetes, TLS proxy, runbooks | Not started |
+| Part 2, Phase 3: PostgreSQL and Keycloak on Kubernetes, hospital realm imported, demo users loaded | Complete |
+| Part 2, later phases: sample app and TLS proxy in the cluster, network isolation, backup and upgrade, runbooks | Not started |
 
 The Part 1 quick start below builds Part 1 as tagged (`git checkout part1-complete`).
 The current images are run as described under "Running the Phase 1 images", and the
-cluster foundation is built as described under "Building the cluster foundation". Part 2
+cluster foundation is built as described under "Building the cluster foundation", and
+PostgreSQL and Keycloak are deployed as described under "Deploying PostgreSQL and Keycloak". Part 2
 changes are recorded in `docs/build-process.md` under "Part 2: Kubernetes
 deployment".
 
@@ -92,7 +94,9 @@ runs.
 | Python (application image) | 3.13.18 (slim) |
 | gunicorn (application image) | 23.0.0 on Python below 3.10, 27.0.1 on 3.10 and above |
 
-Local image tags: `hospital-iam-keycloak:0.6.0` and `hospital-iam-app:0.6.0`.
+Local image tags: `hospital-iam-keycloak:0.6.0` and `hospital-iam-app:0.6.0` for the
+container flow, and `hospital-iam-keycloak:0.7.0` for the cluster (the same image with the
+sample-application clients registered for HTTPS).
 
 ## Repository layout
 
@@ -107,10 +111,12 @@ hospital-iam/
   app/             app.py, requirements.txt, Dockerfile, .dockerignore
                    (proof-of-concept sample apps)
   k8s/             cluster/kind-config.yaml, base/ (namespace.yaml, pki.yaml,
-                   kustomization.yaml), overlays/local/ (empty until later phases)
+                   postgres.yaml, keycloak.yaml, kustomization.yaml),
+                   overlays/local/ (empty until later phases)
   nginx/           reverse proxy configuration (empty until later phases)
   scripts/         preflight.sh, verify_realm.sh, reconcile_realm.py,
-                   k8s_env.sh, test_netpol.sh, create_secrets.sh, verify_phase2.sh
+                   k8s_env.sh, test_netpol.sh, create_secrets.sh, verify_phase2.sh,
+                   test_restart_persistence.sh, verify_phase3.sh
   docs/            build-process.md, role-matrix.md, testing-guide.md,
                    runbooks/ (empty until later phases)
   .env.example     variable names only, no values; real .env is git-ignored
@@ -235,6 +241,17 @@ The `part2` images are production-shaped: Keycloak runs with `start --optimized`
 against PostgreSQL, and the application runs under gunicorn as a non-root user. They
 are served over plain HTTP on `localhost` until the TLS proxy is added in a later phase.
 
+Since Phase 3 the realm file registers the sample applications' HTTPS addresses
+(`https://apps.hospital.test`) for the cluster, so a sign-in through `http://localhost:5050`
+is refused with an invalid redirect address. To run this container flow again, register the
+local addresses and rebuild the image, and register the HTTPS addresses again before building
+the cluster image:
+
+```bash
+python3 keycloak/scripts/seed_clients.py keycloak/realm/hospital-realm.json --base-url http://localhost:5050
+docker build -t hospital-iam-keycloak:0.6.0 ./keycloak
+```
+
 ## Building the cluster foundation (Phase 2, branch `part2`)
 
 Prerequisites: Docker running, `kubectl` 1.36, `kind` v0.33.0, a `.env` in which every
@@ -299,6 +316,72 @@ traffic. `docs/testing-guide.md` lists what the check covers and how to test eac
 new certificate authority, so remove the old trust with `security remove-trusted-cert
 cluster-ca.pem` and repeat step 4.
 
+## Deploying PostgreSQL and Keycloak (Phase 3, branch `part2`)
+
+Prerequisites: the cluster foundation from the previous section (verified with
+`scripts/verify_phase2.sh`), and `hospital-iam-keycloak:0.7.0` in `versions.env` as
+`KEYCLOAK_LOCAL_IMAGE`. Run every command from the repository root, with
+`. scripts/k8s_env.sh` loaded in each terminal. The Phase 1 containers (`pg`, `keycloak`,
+`app`) are best stopped first, because they use memory that the cluster's Keycloak needs.
+
+**1. Register the sample-application clients for HTTPS, build the image and load it** into
+the cluster node. The realm file is baked into the image, so this produces the `0.7.0` tag.
+
+```bash
+python3 keycloak/scripts/seed_clients.py keycloak/realm/hospital-realm.json --base-url https://apps.hospital.test
+docker build -t "$KEYCLOAK_LOCAL_IMAGE" ./keycloak
+kind load docker-image "$KEYCLOAK_LOCAL_IMAGE" --name "$KIND_CLUSTER_NAME"
+```
+
+If Docker's image store makes `kind load docker-image` fail, save the image and load the
+archive instead:
+
+```bash
+docker save --platform linux/arm64 -o /tmp/kc.tar "$KEYCLOAK_LOCAL_IMAGE"
+kind load image-archive /tmp/kc.tar --name "$KIND_CLUSTER_NAME" && rm /tmp/kc.tar
+```
+
+**2. Deploy PostgreSQL** and prove that it keeps its data when its pod is deleted.
+
+```bash
+k apply -f k8s/base/postgres.yaml
+k -n hospital-iam rollout status statefulset/postgres --timeout=240s
+bash scripts/test_restart_persistence.sh postgres
+```
+
+**3. Deploy Keycloak.** The first start creates the schema and imports the realm, which can
+take one to three minutes.
+
+```bash
+k apply -f k8s/base/keycloak.yaml
+k -n hospital-iam rollout status deployment/keycloak --timeout=420s
+```
+
+**4. Reach Keycloak without the proxy** through a port-forward, kept open in a second terminal
+(the admin API on port 18080, the health endpoints on 19000). A port-forward is bound to one
+pod and has to be started again whenever the pod is replaced.
+
+```bash
+k -n hospital-iam port-forward deploy/keycloak 18080:8080 19000:9000
+```
+
+**5. Load the fictional users, then run the checks.**
+
+```bash
+set -a; . ./.env; set +a
+KEYCLOAK_URL=http://localhost:18080 python3 keycloak/demo/load_demo_users.py
+bash scripts/test_restart_persistence.sh keycloak
+bash scripts/verify_phase3.sh
+```
+
+The admin console is not reachable yet: with `KC_HOSTNAME_ADMIN` set, it redirects to
+`https://iam-admin.hospital.test`, which the proxy serves in a later phase. The admin REST
+API works through the port-forward. The realm is imported only when it does not exist, so
+changing `keycloak/realm/hospital-realm.json` and redeploying does not change a running
+realm; `docs/build-process.md` (Part 2, Phase 3, decision 8) describes how changes reach a
+live realm. `docs/testing-guide.md` lists what `verify_phase3.sh` covers and how to test each
+part by hand.
+
 ## Part 2 workstation checks
 
 Two scripts check the workstation and the realm. Both are run from the repository root.
@@ -323,15 +406,16 @@ With the Keycloak container from the quick start running, signs in as the admin
 and prints the realm's session and password settings as the server reports them.
 If the sign-in is refused, the script prints Keycloak's reason.
 
-The cluster has its own check, `bash scripts/verify_phase2.sh`, described under "Building
-the cluster foundation".
+The cluster has its own checks, `bash scripts/verify_phase2.sh` for the foundation and
+`bash scripts/verify_phase3.sh` for PostgreSQL and Keycloak, described under "Building the
+cluster foundation" and "Deploying PostgreSQL and Keycloak".
 
 ## Testing
 
 `docs/testing-guide.md` is a step-by-step walkthrough for trying out the system as
 run in "Running the Phase 1 images": the accounts to use, what to look at in the admin
-console, and ten short tests with expected results. It ends with a section on checking
-the cluster foundation.
+console, and ten short tests with expected results. It ends with sections on checking the
+cluster foundation and the PostgreSQL and Keycloak deployment.
 
 ## Hospital realm
 
@@ -372,6 +456,10 @@ applications enforce it, is in `docs/role-matrix.md`.
 | Pod Security | Namespace `hospital-iam` enforces `baseline` and warns and audits at `restricted`, pinned to Kubernetes 1.36 |
 | TLS certificates | A local CA (fictional) signs one server certificate for the three public hostnames; cert-manager renews it automatically |
 | Cluster Secrets | One Secret per consumer, created from `.env`; values are validated and never printed or committed |
+| Database account | Keycloak connects as its own role, which is not a superuser and owns only the `keycloak` database; the superuser password is used by no other workload |
+| Workload privileges | PostgreSQL and Keycloak run as non-root users with all capabilities dropped and no Kubernetes API token, and meet the `restricted` Pod Security level |
+| Identity data | Kept on a persistent volume that survives pod restarts; a restart test proves it for both workloads |
+| Management port | Keycloak's health and metrics port (9000) is not in the Service and is reachable only by the kubelet's probes and an explicit port-forward |
 
 Details and reasoning are in `docs/build-process.md`.
 
