@@ -4,9 +4,9 @@ A step-by-step walkthrough for trying out the project without reading the build
 process. Everything here uses fictional users and data. It describes the system as
 run on branch `part2` (README, "Running the Phase 1 images"). The single-container
 Part 1 system is on the `part1-complete` tag. The Kubernetes cluster foundation
-(Part 2, Phase 2) and the PostgreSQL and Keycloak deployment (Part 2, Phase 3) are
-checked separately, in the last two sections; they do not need the containers described
-here.
+(Part 2, Phase 2), the PostgreSQL and Keycloak deployment (Part 2, Phase 3) and the
+sample application, proxy and network policies (Part 2, Phase 4) are checked separately,
+in the last three sections; they do not need the containers described here.
 
 ## Before you begin
 
@@ -467,6 +467,178 @@ empty database shows `Realm 'hospital' imported` instead.
 | The Keycloak pod restarts with `Failed to obtain JDBC connection` or an authentication error | PostgreSQL is not Ready, or `KEYCLOAK_DB_PASSWORD` in `.env` was changed after PostgreSQL first started. The role is created once, so the password in the database does not follow `.env` |
 | `verify_phase3.sh` reports `OOMKilled` | Keycloak's memory limit in `k8s/base/keycloak.yaml` is too low for its heap |
 | The administrator sign-in is refused (HTTP 401) | The values in `.env` differ from those in Secret `keycloak-admin`, or the bootstrap administrator was created earlier with other values |
-| The admin console in a browser redirects to `iam-admin.hospital.test` | Expected until the proxy serves that hostname. Use the admin REST API through the port-forward |
+| The admin console in a browser redirects to `iam-admin.hospital.test` | Expected: that is the admin console's own hostname, served by the proxy once Phase 4 is deployed (next section). Before that, use the admin REST API through the port-forward |
 | Edited `hospital-realm.json` but the running realm did not change | Expected: the realm is imported only when it does not exist (test H) |
 | `load_demo_users.py` cannot reach Keycloak | Set `KEYCLOAK_URL=http://localhost:18080` and keep the port-forward open |
+
+## Checking the application, proxy and network policies on the cluster (Part 2, Phase 4)
+
+These checks cover the workloads deployed in the README section "Deploying the application,
+proxy and network policies". They need the previous section's deployment with the demo users
+loaded, the three hostnames in `/etc/hosts`, and `cluster-ca.pem` in the repository root,
+trusted by the browser. Every terminal needs the shortcut loaded first:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+### Everything at once
+
+```bash
+bash scripts/verify_phase4.sh
+```
+
+**Expect:** `[ OK ]` lines in the sections Manifests and pinned images, Workloads, Services
+and exposure, Network policies, TLS and proxy behaviour, Proxy log and Network isolation, and
+a last line of `0 failure(s)`. A `[WARN]` line is not a failure; it names a point to look at,
+such as an image that could not be confirmed on the node or an error line in the proxy log.
+The script creates and removes one throwaway pod (it is the isolation test below).
+
+### The automated tests
+
+**A. Network isolation.**
+
+```bash
+bash scripts/test_isolation.sh
+```
+
+**Expect:** sixteen `[ OK ]` lines and `16 passed, 0 failed.` It tries connections from the
+nginx pod, the application pod and a throwaway pod: the allowed paths open, everything else
+times out (about a minute in all), the admin name answers the throwaway pod with 403, the
+public name answers it with 200, `/admin/` with 404, and an unknown host name on port 8080
+gets no answer.
+
+**B. Sign-in and the role matrix, over HTTPS.**
+
+```bash
+python3 scripts/test_sso.py grid
+```
+
+**Expect:** for each of the six roles three `[ OK ]` lines (first sign-in with the steps
+password, authenticator enrollment, password change; the wiki and the dashboard open with no
+second sign-in; all 13 pages match `docs/role-matrix.md`), one more for the sign-out of the
+`nurse`, one for the audit address, and `20 passed, 0 failed.` Two `[INFO]` lines report that
+the wiki session stays open after signing out of the EHR and that the test users were removed.
+The test users are named `zz.grid.<role>`; they are created and deleted in the hospital
+realm, and Keycloak's admin events record both.
+
+**C. The administration console through the admin name.**
+
+```bash
+python3 scripts/test_sso.py admin
+```
+
+**Expect:** six `[ OK ]` lines (the master realm's form posts to the admin name; the bootstrap
+administrator reaches the console; the admin REST API answers through the proxy; the public
+name answers 404 for the console, the API and the master realm's sign-in endpoint) and
+`6 passed, 0 failed.`
+
+**D. How long a revoked account keeps its access.**
+
+```bash
+python3 scripts/test_sso.py revocation
+```
+
+**Expect:** about six minutes of output ending `4 passed, 0 failed.` Case A reports how long
+the EHR kept serving a user whose account was disabled and whose Keycloak sessions were ended:
+close to the realm's 300-second access token lifespan (the script requests the page every 5
+seconds). Case B repeats it and restarts the application: access ends within seconds.
+
+### One part at a time
+
+**E. HTTPS and the redirect.**
+
+```bash
+curl -sI http://iam.hospital.test/realms/hospital | head -3
+curl -s --cacert cluster-ca.pem https://iam.hospital.test/realms/hospital/.well-known/openid-configuration | python3 -m json.tool | head -4
+echo | openssl s_client -connect iam.hospital.test:443 -servername iam.hospital.test 2>/dev/null | grep -Eo 'TLSv1\.[23]' | head -1
+```
+
+**Expect:** `301` with `Location: https://iam.hospital.test/realms/hospital`; the discovery
+document's `issuer` as `https://iam.hospital.test/realms/hospital`, with no certificate error;
+`TLSv1.3` (or `TLSv1.2`).
+
+**F. The administration side is hidden on the public name.**
+
+```bash
+for p in /admin/ /admin/master/console/ /realms/master; do curl -s -o /dev/null -w "$p %{http_code}\n" --cacert cluster-ca.pem https://iam.hospital.test$p; done
+curl -s -o /dev/null -w '%{http_code}\n' --cacert cluster-ca.pem https://iam-admin.hospital.test/
+```
+
+**Expect:** `404` three times, then `302` from the admin name. In a browser,
+`https://iam-admin.hospital.test/` shows the administration console's sign-in (use the
+bootstrap administrator from `.env`) and `https://iam.hospital.test/admin/` shows a 404 page.
+
+**G. Single sign-on in a browser.** Open `https://apps.hospital.test/` in a private window and
+choose the EHR. Sign in as `nina.nurse` with the temporary password from `DEMO_USER_PASSWORD`;
+Keycloak asks for an authenticator first and then for a new password of at least 14
+characters. Then open the wiki and the dashboard from the top bar.
+
+**Expect:** no certificate warning; the EHR home page lists roles `nurse`; the wiki and the
+dashboard open without asking again. In the EHR "Sign orders" is Denied, and opening
+`https://apps.hospital.test/ehr/p/orders` returns a 403 page.
+
+**H. Roles per user.** In separate private windows sign in as `paul.physician` and `ivy.it`
+(both are asked for an authenticator and a new password on first use).
+
+**Expect:** `paul.physician` can open "Sign orders" in the EHR; `ivy.it` sees "Platform
+administration" as Allowed in all three applications and "Chart notes and vitals" as Denied.
+The full table is in `docs/role-matrix.md`.
+
+**I. Network isolation by hand.**
+
+```bash
+k -n hospital-iam exec deploy/nginx -- curl -s -o /dev/null -m 5 -w '%{http_code}\n' http://keycloak:8080/realms/hospital
+k -n hospital-iam exec deploy/nginx -- curl -s -o /dev/null -m 5 -w '%{http_code}\n' http://keycloak:9000/health/ready
+k -n hospital-iam exec deploy/sample-app -- python -c "import socket; socket.create_connection(('postgres', 5432), timeout=4)"
+```
+
+**Expect:** `200` for the first (nginx may reach Keycloak's port 8080); `000` after a wait of
+five seconds for the second (the management port is closed to every pod); a `TimeoutError`
+traceback after four seconds for the third (the application may not reach the database).
+
+**J. The proxy log holds no query strings.**
+
+```bash
+k -n hospital-iam logs deploy/nginx --tail=15
+```
+
+**Expect:** lines of the form `time client-address "host" "GET /path" status bytes seconds
+"user agent"`; paths such as `/ehr/callback` without `?code=...`.
+
+**K. Revocation by hand.** Sign in as `sam.scheduler` and open the EHR home page, which shows
+"Session ends in about N seconds". In the admin console (`https://iam-admin.hospital.test/`,
+realm `hospital`, Users) open `sam.scheduler`, switch **Enabled** off and, on the Sessions
+tab, sign the user out. Reload the EHR page in the signed-in window several times.
+
+**Expect:** the page is still served, with the countdown running, until it reaches zero (at
+most 300 seconds after sign-in); the next reload shows the sign-in form, and signing in as
+`sam.scheduler` is refused. Switch **Enabled** back on afterwards.
+
+**L. Restarting the application.**
+
+```bash
+k -n hospital-iam rollout restart deploy/sample-app
+k -n hospital-iam rollout status deploy/sample-app
+```
+
+**Expect:** after the restart a signed-in browser's next request is sent to Keycloak, because
+the application's sessions are gone. A user whose Keycloak session is still valid is signed
+back in silently; a user whose account was disabled gets the sign-in form (test K).
+
+### Troubleshooting the application, proxy and network policies
+
+| Symptom | Cause and fix |
+|---|---|
+| `cluster-ca.pem not found` from `verify_phase4.sh` or `test_sso.py` | The file is exported in the cluster foundation (README, "Building the cluster foundation") and has to be in the repository root |
+| The browser warns about the certificate | The local CA is not trusted. Repeat the `security add-trusted-cert` step of the cluster foundation; Firefox keeps its own store and needs the CA imported. After the cluster is recreated the new CA has to be trusted again, and a browser that remembers the HSTS header will not offer to continue past the warning |
+| `crictl: command not found` | `crictl` is inside the node container: `docker exec "${KIND_CLUSTER_NAME}-control-plane" crictl images` |
+| The `sample-app` pod is `ErrImagePull` or `ImagePullBackOff` | The image is not on the node. Load it again (README, step 1 of the Phase 4 section) |
+| Sign-in ends with `Invalid parameter: redirect_uri` | The realm's clients are registered for another address, for example `http://localhost:5050` from the container flow. The cluster needs the HTTPS registration of Phase 3 |
+| nginx answers `502 Bad Gateway` | The upstream is not Ready or is blocked: `k -n hospital-iam get pods`, `k -n hospital-iam logs deploy/nginx`. During a restart of the application a 502 for a few seconds is normal |
+| Pods become NotReady after the network policies are applied | The kubelet's probes are not getting through. `k -n hospital-iam describe pod <name>` shows the failing probe; the policies in `k8s/base/networkpolicies.yaml` need no rule for probes, so check that the Calico pods in `calico-system` are healthy |
+| `https://iam-admin.hospital.test` answers 403 | The address nginx sees for this computer is outside `nginx-admin-allow`. `k -n hospital-iam logs deploy/nginx \| grep iam-admin` shows it; add its range to the ConfigMap in `k8s/base/nginx.yaml`, apply the file and run `k -n hospital-iam rollout restart deploy/nginx` |
+| The admin console's sign-in ends at a 404 page | The master realm's Frontend URL is not set. Run `scripts/set_admin_frontend_url.py` (README, step 3 of the Phase 4 section); `--check` reports the current value |
+| `verify_phase4.sh` warns about error lines in the proxy log | Refusals by the admin allow-list are not counted. Show the others with `k -n hospital-iam logs deploy/nginx \| grep -E '\[(emerg\|alert\|crit\|error)\]'` |
+| `test_isolation.sh` reports a "blocked" path as open | A policy is missing or Calico is not enforcing it: `k -n hospital-iam get networkpolicy` and `bash scripts/test_netpol.sh` |
+| `test_sso.py` stops with `Could not open a port-forward` | `kubectl` cannot reach the cluster or the `keycloak` pod is not running. Set `KEYCLOAK_ADMIN_URL` to the address of a separately started port-forward to use that instead |

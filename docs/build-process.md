@@ -1878,3 +1878,454 @@ sample application and the nginx proxy are not deployed.
 - The realm file now registers HTTPS addresses for the sample applications, so the
   container flow of Part 2, Phase 1, which serves them at `http://localhost:5050`, no
   longer matches it (see the README).
+
+---
+
+## Part 2, Phase 4: Sample application, TLS proxy and network isolation
+
+### Goal
+
+Put the sample applications and the nginx reverse proxy in the cluster, so that the whole
+system is reached over HTTPS under three hostnames, and restrict the network so that nginx
+is the only way in. Then prove it: single sign-on with multi-factor authentication through
+the proxy, the role matrix enforced over HTTPS, the isolation of each workload, and the
+time it takes for a revoked account to lose access.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-11 |
+| Cluster | As built in Part 2, Phases 2 and 3 (Kubernetes v1.36.4, Calico v3.33.0) |
+| Sample application | Image `hospital-iam-app:0.6.0`, the image built in Part 2, Phase 1, unchanged (Python 3.13.18, gunicorn 27.0.1) |
+| nginx | `nginxinc/nginx-unprivileged:1.30.6-alpine`, pinned by digest (`NGINX_IMAGE` in `versions.env`); the server reports nginx 1.30.6 |
+| New workloads | Deployments `sample-app` and `nginx` in namespace `hospital-iam` |
+| Public hostnames | `iam.hospital.test`, `apps.hospital.test`, `iam-admin.hospital.test`, resolved to `127.0.0.1` through `/etc/hosts` |
+
+### Decisions
+
+**1. The sample application is one Deployment, running the Phase 1 image.**
+`k8s/base/app.yaml` defines a Deployment and a ClusterIP Service named `sample-app` on
+port 5050. The application code was not changed: the image already took its addresses
+from the environment (Part 2, Phase 1), so the tag `hospital-iam-app:0.6.0` is recorded
+as `APP_LOCAL_IMAGE` in `versions.env` and loaded into the node.
+
+| Setting | Source | Purpose |
+|---|---|---|
+| `APP_BASE_URL` | Manifest | `https://apps.hospital.test`: the address browsers use; it is the redirect address sent to Keycloak and makes the session cookie `Secure` |
+| `KEYCLOAK_ISSUER` | Manifest | `https://iam.hospital.test/realms/hospital`: the issuer that tokens carry |
+| `KEYCLOAK_DISCOVERY_URL` | Manifest | `http://keycloak:8080/realms/hospital/.well-known/openid-configuration`: where the application itself fetches the discovery document |
+| `PROXY_HOPS` | Manifest | `1`: trust exactly one proxy's `X-Forwarded-*` headers |
+| `EHR_CLIENT_SECRET`, `WIKI_CLIENT_SECRET`, `DASHBOARD_CLIENT_SECRET` | Secret `client-secrets` | The three clients' secrets |
+| `APP_SECRET_KEY` | Secret `app-session` | Signs the session cookie |
+
+- *The application talks to Keycloak over the cluster's own address.* It fetches the
+  discovery document, and later exchanges codes and reads keys, at
+  `http://keycloak:8080`. Because Keycloak runs with `KC_HOSTNAME_BACKCHANNEL_DYNAMIC`
+  (Part 2, Phase 3), a request made that way gets token and key endpoints on that address
+  while the issuer stays public, so the ID token's issuer still matches `KEYCLOAK_ISSUER`.
+  The application therefore needs neither the public name nor the local CA.
+- *One replica, strategy `Recreate`.* Login sessions are held in the process's memory, so
+  a second pod would sign users out at random, and a surge pod would briefly run beside
+  the old one.
+- *Meets `restricted` and has a read-only root filesystem.* It runs as the image's
+  numeric user 10001, with `runAsNonRoot`, the runtime's default seccomp profile,
+  `allowPrivilegeEscalation: false`, all capabilities dropped and no Kubernetes API token.
+  The only writable places are `/tmp`, an `emptyDir` limited to 64 Mi, and `/dev/shm`,
+  where gunicorn keeps its worker heartbeat files (the image's start command); the image
+  writes no bytecode.
+- *Probes* request `/healthz` for readiness and liveness. Resources: requests of 50m CPU
+  and 128 Mi, limits of 500m CPU and 256 Mi.
+
+**2. nginx is an unprivileged, read-only Deployment configured from ConfigMaps.**
+`k8s/base/nginx.yaml` defines two ConfigMaps, a Deployment and a Service.
+
+- *The image is `nginx-unprivileged`,* which runs as user 101 and listens on the
+  unprivileged ports 8443 (HTTPS) and 8080 (HTTP). The Deployment sets `runAsNonRoot`,
+  seccomp, `allowPrivilegeEscalation: false`, all capabilities dropped,
+  `readOnlyRootFilesystem: true` and no API token. The writable places are `/tmp`
+  (`emptyDir`, 64 Mi), which holds the pid file and nginx's temporary files, and the log
+  paths, which the image links to standard output and standard error.
+- *The configuration replaces the image's `nginx.conf` and its `conf.d` directory.* The
+  ConfigMap `nginx-conf` holds `nginx.conf`, the site file `hospital.conf` and a shared
+  `proxy-params.conf`. The same ConfigMap is mounted twice, because nginx includes every
+  `*.conf` file in `conf.d` and that directory must hold only the site file. Replacing
+  `nginx.conf` makes the logging entirely this project's (decision 4); the image's
+  default configuration logs the full request line.
+- *Resources:* requests of 50m CPU and 64 Mi, limits of 500m CPU and 256 Mi. Probes
+  request `/healthz` on port 8080.
+- *Plain HTTP, port 8080.* A request for an unknown host name gets no answer (the
+  connection is closed). The three public names are redirected to the same address over
+  HTTPS with status 301. `/healthz` answers the kubelet's probes, which arrive with the
+  pod's address as the host name and so reach the default server.
+- *Forwarding.* Every proxied request carries `Host`, `X-Forwarded-Proto: https`,
+  `X-Forwarded-Host`, `X-Forwarded-Port: 443` and `X-Forwarded-For`. The last is set to
+  the address nginx saw, not appended to whatever the client sent, so a client cannot
+  choose the address that Keycloak records. Connections to the two upstreams (`keycloak:8080`
+  and `sample-app:5050`) are kept alive.
+- *Buffers.* `proxy_buffer_size 128k`, `proxy_buffers 4 256k` and
+  `proxy_busy_buffers_size 256k`: Keycloak's responses carry large cookies and long
+  redirect addresses, and the default buffers produce `502 Bad Gateway` during sign-in.
+- *`server_tokens off`,* so the `Server` header reads `nginx` with no version.
+
+**3. TLS ends at nginx, with the certificate cert-manager issues.**
+The Secret `hospital-tls` (Part 2, Phase 2) is mounted at `/etc/nginx/tls`, read-only,
+with file mode 0440 and `fsGroup: 101` so that the unprivileged user can read the key.
+
+- Protocols are TLS 1.2 and 1.3. The cipher list for TLS 1.2 is ECDHE with AES-GCM or
+  ChaCha20-Poly1305 only; server cipher preference is off; session tickets are off.
+- A request whose TLS server name is not one of the three is refused during the
+  handshake (`ssl_reject_handshake`), so the proxy never presents a certificate for an
+  unexpected name.
+- *Strict-Transport-Security* `max-age=31536000` is sent on all three names, without
+  `includeSubDomains`. Keycloak sends its own copy of the header, so `proxy_hide_header`
+  removes it and nginx adds the single header the browser sees.
+- The applications' name also sends `Content-Security-Policy` (`default-src 'none';
+  style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`, which fits pages
+  that have inline styles and no scripts, images or forms), `X-Content-Type-Options:
+  nosniff` and `Referrer-Policy: no-referrer`. Keycloak's own security headers
+  (`X-Frame-Options`, its content security policy) pass through unchanged.
+
+**4. The request log leaves out query strings.**
+The log format is `time, client address, host, method and path, status, bytes, duration,
+user agent`. It records the path (`$uri`) and never the query string, because the query
+string of `/<app>/callback` carries a one-time authorization code and the query string of
+a sign-out request carries the user's ID token (`id_token_hint`). The log goes to standard
+output, where `kubectl logs` reads it. The client address in each line is the address
+that nginx saw, which is also the one passed to Keycloak (decision 2).
+
+**5. Keycloak is served under two names, and only the admin name reaches the administration side.**
+
+- *`iam.hospital.test`* proxies to Keycloak for the sign-in pages and the OpenID Connect
+  endpoints. `/admin/` (the administration console and the admin REST API) and the
+  master realm (`/realms/master`) answer 404 on this name.
+- *`iam-admin.hospital.test`* proxies everything to Keycloak but only for the addresses
+  listed in the ConfigMap `nginx-admin-allow`; any other address gets 403. The list is
+  `127.0.0.1` and `172.16.0.0/12`, the range Docker assigns to its networks, where a
+  connection from the workstation appears to come from (the observed address is in the
+  observations). Pods are in `192.168.0.0/16` and are outside it. In a real deployment the
+  list holds the hospital's administrative network. It is a separate ConfigMap so that it
+  can change without touching the rest of the configuration.
+- *The applications* are served on `apps.hospital.test` and proxied to `sample-app`.
+
+**6. The master realm's Frontend URL is set to the admin name.**
+Keycloak creates the master realm itself, so the realm file imported at start does not
+cover it. By default the master realm's sign-in pages post their forms to the public name
+(`KC_HOSTNAME`). With `/realms/master` refused on that name (decision 5), an administrator
+signing in at `iam-admin.hospital.test` would be sent to a page that does not exist.
+Setting the master realm's Frontend URL to `https://iam-admin.hospital.test` makes every
+master-realm page and token use the admin name, and the hospital realm is unaffected.
+`scripts/set_admin_frontend_url.py` sets it through the admin API, changes nothing if the
+value is already correct, and has a `--check` mode. The value is stored in the database,
+so it is part of a database backup. Admin tokens obtained through the port-forward keep
+working: the scripts of the earlier phases sign in the same way.
+
+**7. Only nginx is exposed, and only on the workstation's loopback address.**
+Service `nginx` is a `NodePort` on 30443 (HTTPS) and 30080 (HTTP). The kind
+configuration of Part 2, Phase 2 publishes them on `127.0.0.1:443` and `127.0.0.1:80`.
+`externalTrafficPolicy: Local` keeps the address of the connecting client instead of
+replacing it with the node's, so the proxy and, through it, Keycloak's audit log see where
+a connection came from. Every other Service is a ClusterIP.
+
+**8. Network policies deny all ingress and open each path by label and port.**
+`k8s/base/networkpolicies.yaml` defines five policies in `hospital-iam`.
+
+| Policy | Pods it protects | Allowed in |
+|---|---|---|
+| `default-deny-ingress` | every pod | nothing |
+| `allow-nginx-from-anywhere` | nginx | TCP 8443 and 8080 from any source (connections arrive through the node port from outside the cluster) |
+| `allow-app-from-nginx` | sample-app | TCP 5050 from nginx |
+| `allow-keycloak-from-nginx-and-app` | keycloak | TCP 8080 from nginx and from sample-app |
+| `allow-postgres-from-keycloak` | postgres | TCP 5432 from keycloak |
+
+- Policies are additive: a connection is allowed if any policy that selects the
+  destination allows it. Selection is by the label `app.kubernetes.io/name`.
+- *No rule is needed for the kubelet's probes.* Probes come from the node itself, and
+  Calico always lets a node reach the pods that run on it. After the policies were applied,
+  both new pods and the two older ones stayed Ready with no restart. Keycloak's management
+  port 9000 has no rule, so only the kubelet reaches it.
+- *`kubectl port-forward` and `kubectl exec` are not affected,* because they do not
+  create connections between pods. The scripts of the earlier phases, and the admin
+  access of the tests below, work through a port-forward after the policies are applied.
+  Who may use them is a matter of Kubernetes roles (limitations).
+- *Only ingress is restricted.* Egress stays open (limitations).
+- The comments in `networkpolicies.yaml` state the allowed paths, so that a later change
+  starts from the intended picture.
+
+**9. `scripts/test_isolation.sh` proves the policies by trying to break them.**
+It opens connections from the real nginx and sample-app pods (through `kubectl exec`) and
+from a throwaway pod that no rule favours, and compares each result with the table above.
+Every "blocked" result is a timeout of a few seconds. The throwaway pod meets `restricted`,
+uses the pinned nginx image and is deleted when the script ends. The script ends with a
+few requests from that pod to nginx.
+
+| Source | Destination | Expected |
+|---|---|---|
+| nginx | keycloak:8080 | open |
+| nginx | sample-app:5050 | open |
+| nginx | postgres:5432 | blocked |
+| nginx | keycloak:9000 | blocked |
+| sample-app | keycloak:8080 | open |
+| sample-app | postgres:5432 | blocked |
+| sample-app | keycloak:9000 | blocked |
+| outsider | keycloak:8080, sample-app:5050, postgres:5432, keycloak:9000 | blocked |
+| outsider | nginx:8443 | open |
+| outsider | admin name through nginx | HTTP 403 (address outside the allow-list) |
+| outsider | public name, `/realms/hospital/.well-known/openid-configuration` | HTTP 200 |
+| outsider | public name, `/admin/` | HTTP 404 |
+| outsider | unknown host name on port 8080 | no answer |
+
+Each kind of source has an "open" result alongside its "blocked" ones, so a probe method
+that cannot connect at all would fail the test instead of passing it.
+
+**10. `scripts/test_sso.py` signs in the way a browser does.**
+It uses only the Python standard library and has three subcommands. HTTPS is verified
+against the local CA (`cluster-ca.pem`). Test users are named `zz.<purpose>.<role>`, are
+created through the Keycloak admin API (over the script's own port-forward, so the tests
+do not depend on the proxy they exercise) and are removed when the script ends, including
+after a failure; leftovers from an earlier run are removed first. Their creation and
+deletion appear in the realm's admin events like any other administration.
+
+- *`grid`.* One test user per role signs in through `https://apps.hospital.test/ehr/` and
+  completes what Keycloak asks: the password, enrollment of an authenticator (the script
+  reads the secret from the enrollment page and computes the six-digit code, RFC 6238
+  with SHA-1 and a 30-second step, and never reuses a code within a step) and the forced
+  change of the temporary password (to a new random one, because the password history
+  rejects reuse). It then checks, for each role:
+  1. the sign-in steps were exactly password, enrollment, password change;
+  2. the wiki and the dashboard open with no further sign-in (single sign-on);
+  3. each of the 13 pages of the three applications opens with HTTP 200 where
+     `docs/role-matrix.md` allows the role and returns 403 where it does not, and the
+     application's home page lists the same pages as allowed.
+
+  For `nurse` it also signs out of the EHR and checks that Keycloak's session ended. At
+  the end it compares the client address in Keycloak's `LOGIN` events with the address
+  nginx logged. The expected matrix is written out in the script, independently of the
+  application's code, so the test is a second opinion; it was also run against a
+  deliberately wrong matrix and fails on it.
+- *`admin`.* The bootstrap administrator signs in at the admin name with the same
+  authorization-code request the administration console makes (with PKCE), checks that
+  the master realm's form posts to the admin name, obtains a token through the admin name,
+  calls the admin REST API through the proxy, and checks that the public name answers 404
+  for the console, the API and the master realm's sign-in endpoint.
+- *`revocation`.* See decision 11.
+
+**11. A revoked account keeps access for up to one token lifespan; restarting the application ends it at once.**
+Each application keeps its own login session and ends it when the ID token expires, which
+is the realm's access token lifespan (300 seconds). It does not ask Keycloak in between,
+and the sample applications do not implement back-channel logout. Disabling an account and
+ending its Keycloak sessions stops every new sign-in immediately, but a session an
+application already holds lasts until its token expires. Three levers shorten that:
+
+- *Restarting the application* discards its in-memory sessions, so the next request of
+  every user goes to Keycloak. Other users sign in again silently through their Keycloak
+  session; the revoked user cannot. It is immediate and signs everyone out of the three
+  applications for a moment.
+- *A shorter token lifespan* narrows the window for everyone at the cost of more frequent
+  silent redirects to Keycloak. It is a realm setting and was not changed.
+- *Back-channel logout* would make Keycloak tell each application to end the session; it
+  is not implemented in the proof-of-concept applications.
+
+`test_sso.py revocation` measures the first two. Case A signs a test user in to the three
+applications, disables the account, ends its Keycloak sessions, and requests the EHR every
+5 seconds until Keycloak's sign-in form appears. Case B does the same for a second user and
+then restarts the Deployment `sample-app`. The results are in the verification table. The
+offboarding runbook uses the application restart for a removal that must take effect at
+once, and states the window for one that does not.
+
+**12. `scripts/verify_phase4.sh` checks the phase.**
+It is read-only apart from the throwaway pod that `test_isolation.sh` creates and removes.
+It sends HTTPS requests from the workstation to the three names, so `/etc/hosts` and
+`cluster-ca.pem` must be in place.
+
+| Section | Checks |
+|---|---|
+| Manifests and pinned images | Both images match `versions.env`; a server-side dry run of the three manifests produces no `restricted` Pod Security warning; the node holds the application image |
+| Workloads | Both Deployments ready (1/1) with no restart; read-only root filesystem; non-root |
+| Services and exposure | `nginx` is a NodePort on 30443 and 30080 with `externalTrafficPolicy: Local`; every other Service is a ClusterIP; `sample-app` exposes only 5050; the node publishes 30443 on `127.0.0.1:443` |
+| Network policies | The five policies exist |
+| TLS and proxy behaviour | The discovery document is served with the public issuer and the certificate verifies against the local CA; the served certificate is the one in Secret `hospital-tls`; TLS 1.2 or 1.3 is negotiated; plain HTTP redirects with 301; `/admin/`, `/admin/master/console/`, `/realms/master` and the master realm's discovery document answer 404 on the public name; the admin name answers the workstation; the master realm's issuer is the admin name; exactly one `Strict-Transport-Security` header; the `Server` header has no version; the applications' name sends the content security policy and `nosniff`; `/healthz` answers through the proxy; an unknown TLS name is refused at the handshake; port 9000 is not reachable from the workstation |
+| Proxy log | No query string, authorization code, `session_code`, `state` or `id_token_hint` in the log; no errors other than refusals by the admin allow-list |
+| Network isolation | Runs `scripts/test_isolation.sh` |
+
+### Process
+
+All commands run from the repository root, with `. scripts/k8s_env.sh` sourced in each
+terminal (Part 2, Phase 2).
+
+1. Load the application image into the node (the image exists from Part 2, Phase 1) and
+   confirm it is there:
+
+   ```bash
+   kind load docker-image hospital-iam-app:0.6.0 --name "$KIND_CLUSTER_NAME"
+   docker exec "${KIND_CLUSTER_NAME}-control-plane" crictl images | grep hospital-iam-app
+   ```
+
+2. Deploy the application and the proxy, before any policy, so that a failure has one
+   possible cause:
+
+   ```bash
+   k apply -f k8s/base/app.yaml -f k8s/base/nginx.yaml
+   k -n hospital-iam rollout status deploy/sample-app deploy/nginx --timeout=180s
+   k -n hospital-iam logs deploy/nginx
+   ```
+
+3. Point the master realm at the admin name, through a port-forward kept open in a second
+   terminal (`k -n hospital-iam port-forward deploy/keycloak 18080:8080`); the second run
+   shows that the script is idempotent:
+
+   ```bash
+   KEYCLOAK_URL=http://localhost:18080 python3 scripts/set_admin_frontend_url.py
+   KEYCLOAK_URL=http://localhost:18080 python3 scripts/set_admin_frontend_url.py
+   ```
+
+4. Check the proxy by hand, then sign in with a browser as `nina.nurse` (password,
+   authenticator enrollment, new password), open the wiki and the dashboard, and open
+   the admin console at `https://iam-admin.hospital.test/`:
+
+   ```bash
+   curl -sI http://iam.hospital.test/realms/hospital | head -3
+   curl -s --cacert cluster-ca.pem https://iam.hospital.test/realms/hospital/.well-known/openid-configuration | python3 -m json.tool | head -4
+   curl -s -o /dev/null -w '%{http_code}\n' --cacert cluster-ca.pem https://iam.hospital.test/admin/
+   ```
+
+5. Apply the network policies and test the isolation:
+
+   ```bash
+   k apply -f k8s/base/networkpolicies.yaml
+   k -n hospital-iam get networkpolicy,pods
+   bash scripts/test_isolation.sh
+   ```
+
+6. Run the sign-in tests, the revocation measurement and the whole-phase check:
+
+   ```bash
+   python3 scripts/test_sso.py grid
+   python3 scripts/test_sso.py admin
+   python3 scripts/test_sso.py revocation
+   bash scripts/verify_phase4.sh
+   ```
+
+### Issues encountered
+
+**The master realm's sign-in form posted to the public name.** The first test of the admin
+sign-in, run against a local Keycloak with the same hostname settings before the cluster
+deployment, showed that the form on the master realm's sign-in page had its action on
+`iam.hospital.test`. With `/realms/master` refused on that name, the administrator's
+sign-in ended at a 404 page. Keycloak builds the master realm's pages from `KC_HOSTNAME`
+even when the request arrived on the admin name. Setting the master realm's Frontend URL
+fixed it (decision 6); the page then posted to the admin name, the console loaded, and
+the public name answered 404 for the same request. `test_sso.py admin` and
+`verify_phase4.sh` both check it.
+
+**The first run of the whole-phase check reported a warning for the nginx log.** The log
+held two lines of the form `[error] ... access forbidden by rule, client: 192.168.x.x,
+server: iam-admin.hospital.test`. They were the refusals that `test_isolation.sh`
+provokes from its throwaway pod (the pod's address is in the pod range, outside the
+allow-list); nginx logs a refusal by an `allow`/`deny` rule at error level. They show the
+allow-list working. The check now excludes that message, so any other error still raises
+the warning.
+
+### Observations
+
+- *The client address is the Docker network's gateway.* Keycloak's `LOGIN` events and
+  nginx's log both recorded `172.18.0.1` for every sign-in from the workstation's browser
+  and scripts. On this workstation, connections reach the node through Docker, so every
+  one appears to come from the same address. The audit log therefore cannot tell
+  workstations apart here; with a proxy that sees real client addresses it can. The
+  address is inside `172.16.0.0/12`, which is why the admin name accepts the workstation.
+- *Sign-in order.* For a new user Keycloak asked for the authenticator enrollment first
+  and the replacement of the temporary password second.
+- *Signing out of one application does not end the others.* Signing out of the EHR ended
+  the Keycloak session, and the EHR asked for a sign-in again, but the wiki session stayed
+  open until its own token expired (decision 11).
+- *Revocation windows.* In case A the EHR was still serving the disabled user 297 seconds
+  after the account was disabled and refused at 302 seconds, which is the 300-second token
+  lifespan plus up to 5 seconds of polling. The user had signed in moments before, so
+  this is the longest window; a user who signed in earlier loses access earlier. In case B
+  access ended 4 seconds after the account was disabled, the time of the restart.
+- *The image's IPv6 helper finds nothing to change.* At start the image's entrypoint
+  reports that `/etc/nginx/conf.d/default.conf` does not exist, because the configuration
+  replaces it; nginx then starts normally.
+- *Worker processes.* `worker_processes auto` started 11 workers, the number of CPUs
+  that the Docker VM has. They are small, and the memory limit is not approached.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Manifests and `versions.env` | Both images match the pinned values; a server-side dry run of the three manifests produced no Pod Security warning; the node holds `hospital-iam-app:0.6.0` |
+| Workloads | `sample-app` and `nginx` ready (1/1) with no restart after the policies were applied; both with a read-only root filesystem and `runAsNonRoot` |
+| Exposure | Service `nginx` is a NodePort on 30443 and 30080 with `externalTrafficPolicy: Local`; every other Service is a ClusterIP; the node publishes 30443 on `127.0.0.1:443` only |
+| Network policies | Five policies exist; `scripts/test_isolation.sh`: 16 passed, 0 failed (every "open" and "blocked" result of the table in decision 9) |
+| TLS | The certificate verifies against the local CA and is the one stored in `hospital-tls`; TLS 1.3 negotiated from the workstation; one `Strict-Transport-Security` header; `Server: nginx` without a version; an unknown TLS name is refused at the handshake |
+| Redirect and hidden paths | Plain HTTP answers 301 to HTTPS; `/admin/`, `/admin/master/console/`, `/realms/master` and the master realm's discovery document answer 404 on the public name |
+| Admin name | Answers the workstation (HTTP 302); the master realm's issuer is `https://iam-admin.hospital.test/realms/master`; refuses a pod's address with 403 |
+| Management port | Keycloak's port 9000 is not reachable from the workstation or from a pod |
+| Proxy log | No authorization code, `session_code`, `state` or `id_token_hint`; the only error-level lines are the two refusals described under issues |
+| Browser sign-in | `nina.nurse` signed in over HTTPS without a certificate warning, the wiki and the dashboard opened with no second sign-in, the allowed and denied pages matched the role matrix, the admin console loaded at the admin name, and the public `/admin/` answered 404 |
+| `test_sso.py grid` | 20 passed, 0 failed: for each of the six roles, the sign-in steps, single sign-on and all 13 pages against the role matrix; the sign-out check; Keycloak's audit address equal to nginx's (`172.18.0.1`) |
+| `test_sso.py admin` | 6 passed, 0 failed |
+| `test_sso.py revocation` | 4 passed, 0 failed: case A access ended 302 seconds after the account was disabled (last served at 297 s; token lifespan 300 s); case B access ended 4 seconds after, with the application restart |
+| Whole-phase check (`scripts/verify_phase4.sh`) | 0 failures; the one warning of its first run is described under issues |
+
+### State at the end of Part 2, Phase 4
+
+```
+hospital-iam/
+  versions.env              adds APP_LOCAL_IMAGE
+  k8s/base/
+    app.yaml                Deployment and Service sample-app
+    nginx.yaml              ConfigMaps nginx-conf and nginx-admin-allow, Deployment and NodePort Service nginx
+    networkpolicies.yaml    default deny plus four allow policies
+    kustomization.yaml      now lists all seven manifests
+  scripts/
+    set_admin_frontend_url.py
+    test_isolation.sh
+    test_sso.py
+    verify_phase4.sh
+```
+
+In the cluster, the `hospital-iam` namespace now also holds the Deployments `sample-app` and
+`nginx`, their Services, the ConfigMaps `nginx-conf` and `nginx-admin-allow`, and the five
+NetworkPolicies. The three applications and Keycloak are reached over HTTPS through nginx
+only, the administration console is reachable at `https://iam-admin.hospital.test` from
+allowed addresses only, and the master realm's Frontend URL is the admin name. Backup,
+upgrade and the runbooks are not done.
+
+### Limitations
+
+- *nginx reads its certificate only when it starts.* cert-manager renews `hospital-tls`
+  30 days before it expires (60 days into its 90-day life) and updates the Secret, but a
+  running nginx keeps serving the old certificate until it is reloaded or restarted. The
+  renewal procedure has to include `kubectl rollout restart deploy/nginx`, or the proxy
+  needs a reload mechanism; this belongs to the hardening phase and to the runbooks.
+- *A browser that has seen these names remembers the HSTS header for a year,* and then
+  refuses to continue past a certificate warning for them. After the cluster is
+  recreated, the new local CA has to be trusted before the names are opened again.
+- *Only ingress is restricted.* A compromised pod can still open connections to any
+  address, including the internet. Egress policies are left to the hardening phase.
+- *Policy selection is by label.* A user who can create pods in the namespace can give a
+  pod the `nginx` label and gain nginx's access; and `kubectl exec` and `port-forward`
+  bypass the policies altogether. Both are controlled by Kubernetes roles, which the
+  hardening phase restricts.
+- *Inside the cluster, nginx to the application and to Keycloak, the application to
+  Keycloak and Keycloak to PostgreSQL still use unencrypted connections.* The policies
+  limit who can connect, not who can read the traffic. The requirements mapping covers
+  this.
+- *The admin allow-list is a network control, not authentication.* On this workstation
+  every connection comes from the Docker gateway, which the list admits, so the list
+  distinguishes the workstation from pods and from nothing else. The administrator still
+  has to sign in. The Keycloak administrator account is the bootstrap one.
+- *The audit log's client address is the Docker gateway here* (observations), so it does
+  not identify a workstation.
+- *Revocation takes up to 5 minutes to reach an application* unless the application is
+  restarted (decision 11), and signing out of one application does not sign out of the
+  others.
+- *The applications keep their sessions in memory, with one replica.* A restart or a
+  crash signs everyone out; running more replicas would need a shared session store.
+- *The master realm's Frontend URL is state in the database, not in Git.* A database
+  recreated from scratch needs `scripts/set_admin_frontend_url.py` run again; a restored
+  backup already carries it.
+- *The Keycloak and PostgreSQL containers still have writable root filesystems,* as noted
+  after Phase 3. The application and nginx do not.
