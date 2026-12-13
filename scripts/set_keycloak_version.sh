@@ -6,7 +6,7 @@
 # Arguments: the Keycloak version, the tag for the locally built image, and optionally the full
 # pinned reference (otherwise the image is pulled and its digest is read from Docker).
 #
-# It changes exactly four lines, and nothing else:
+# It changes exactly five lines, in three files, and nothing else:
 #     versions.env          KEYCLOAK_VERSION, KEYCLOAK_IMAGE, KEYCLOAK_LOCAL_IMAGE
 #     keycloak/Dockerfile   the default of ARG KEYCLOAK_IMAGE
 #     k8s/base/keycloak.yaml  the image of the Keycloak container
@@ -33,7 +33,7 @@ import os, re, sys
 version, tag, ref = sys.argv[1:4]
 local = "hospital-iam-keycloak:" + tag
 
-# Check every file first, so a problem leaves all four untouched.
+# Check every file first, so a problem leaves all three untouched.
 targets = ["versions.env", "keycloak/Dockerfile", "k8s/base/keycloak.yaml"]
 blocked = [t for t in targets if not os.access(t, os.W_OK)]
 if blocked:
