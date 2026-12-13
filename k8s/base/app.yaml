@@ -3,8 +3,7 @@
 #   Deployment sample-app   one replica; login sessions live in the process's memory
 #   Service    sample-app   ClusterIP 5050; only the nginx proxy is allowed to reach it
 #                           (k8s/base/networkpolicies.yaml)
-# The image is built locally and loaded into the cluster. Keep the tag identical to
-# APP_LOCAL_IMAGE in versions.env.
+# The image is built locally and loaded into the cluster.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

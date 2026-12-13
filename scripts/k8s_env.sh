@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Source this file at the start of every terminal session (do not run it):
+# Source this file (do not run it):
 #     . scripts/k8s_env.sh
 # It loads the pinned versions and the secrets, and defines  k , a kubectl that always
 # talks to the hospital-iam kind cluster, whatever kubectl's current context is.

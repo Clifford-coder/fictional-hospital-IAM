@@ -3,7 +3,7 @@
 #                             run once, when the data directory is first initialized
 #   Service   postgres        the stable in-cluster name (ClusterIP, port 5432)
 #   StatefulSet postgres      the server, with its own PersistentVolumeClaim (data-postgres-0)
-# The image is pinned by digest. Keep it identical to POSTGRES_IMAGE in versions.env.
+# The image is pinned by digest.
 apiVersion: v1
 kind: ConfigMap
 metadata:

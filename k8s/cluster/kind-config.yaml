@@ -1,7 +1,7 @@
 # Part 2, Phase 2: the local cluster.
 # One control-plane node, no built-in network plugin (Calico is installed afterwards),
 # and host ports 443 and 80 forwarded to the NodePorts the nginx proxy will use.
-# The node image is pinned by digest; keep it identical to K8S_NODE_IMAGE in versions.env.
+# The node image is pinned by digest.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: hospital-iam

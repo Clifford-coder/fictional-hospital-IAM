@@ -3,8 +3,7 @@
 #   Service    keycloak   the in-cluster name, port 8080 only
 # Port 9000 (health and metrics) is deliberately not in the Service: it is reachable only by
 # the kubelet's probes and by an explicit port-forward.
-# The image is built locally and loaded into the cluster. Keep the tag identical to
-# KEYCLOAK_LOCAL_IMAGE in versions.env.
+# The image is built locally and loaded into the cluster.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -39,7 +38,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: keycloak
-          image: hospital-iam-keycloak:0.7.0
+          image: hospital-iam-keycloak:0.8.0
           imagePullPolicy: IfNotPresent
           # No command or args: the image's own start command is used (start --optimized
           # --import-realm and the success-event option).
@@ -79,8 +78,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-          # Keycloak sizes its JVM heap from the memory limit (70 percent). A pod that is
-          # killed with reason OOMKilled needs a higher limit.
+          # Keycloak sizes its JVM heap from the memory limit (70 percent).
           resources:
             requests:
               cpu: 500m

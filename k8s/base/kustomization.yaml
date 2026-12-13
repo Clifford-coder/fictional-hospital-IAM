@@ -4,6 +4,7 @@ resources:
   - namespace.yaml
   - pki.yaml
   - postgres.yaml
+  - backup.yaml
   - keycloak.yaml
   - app.yaml
   - nginx.yaml

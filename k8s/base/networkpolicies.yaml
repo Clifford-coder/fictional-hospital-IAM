@@ -6,6 +6,7 @@
 #        nginx     -> keycloak    8080
 #        sample-app-> keycloak    8080           (token and key endpoints)
 #        keycloak  -> postgres    5432
+#        backup Job-> postgres    5432           (Phase 5: the nightly dump)
 # Anything not listed is refused, including Keycloak's management port 9000, which only the
 # kubelet's probes use. Probes come from the node itself, and Calico always lets a node reach
 # the pods running on it, so no rule is needed for them. kubectl port-forward and exec are not
@@ -112,6 +113,30 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: keycloak
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres-from-backup
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    # The nightly backup Job (pods labeled postgres-backup). Policies are additive, so this
+    # sits beside allow-postgres-from-keycloak instead of widening it.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-backup
       ports:
         - protocol: TCP
           port: 5432

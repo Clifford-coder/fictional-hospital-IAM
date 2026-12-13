@@ -1,0 +1,201 @@
+# Nightly encrypted backup of the identity database.
+#   ServiceAccount postgres-backup   no permissions and no API token: the Job never talks to Kubernetes
+#   PVC backup-data                  a second volume, separate from the database's own
+#   ConfigMap postgres-backup-script the backup procedure itself
+#   CronJob postgres-backup          runs it every night at 02:30 UTC
+# The Job runs the same PostgreSQL image as the server (same digest), so pg_dump always has the
+# server's major version. It reads the dump from postgres:5432 as Keycloak's own database role
+# (Secret keycloak-db), checks the archive, encrypts it to a public key (Secret
+# backup-gpg-public, created by scripts/backup_keygen.sh) and keeps the last KEEP copies.
+# The matching private key is never in the cluster, so nothing in the namespace can read a backup.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres-backup
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres-backup
+    app.kubernetes.io/part-of: hospital-iam
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-data
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres-backup
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-backup-script
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres-backup
+    app.kubernetes.io/part-of: hospital-iam
+data:
+  backup.sh: |
+    #!/bin/bash
+    # Dump, verify, encrypt, store, prune. Any failed step fails the Job.
+    set -euo pipefail
+    umask 077
+    BACKUP_DIR=${BACKUP_DIR:-/backup}
+    KEEP=${KEEP:-7}
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    name="keycloak-${stamp}.dump.gpg"
+
+    # The plaintext dump and the keyring live only in a memory-backed volume (/work) and are
+    # removed on exit; only the encrypted file reaches the backup volume.
+    work=$(mktemp -d /work/backup.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    export GNUPGHOME="$work/gnupg"
+    mkdir -m 700 "$GNUPGHOME"
+
+    echo "backup: starting $name (PostgreSQL client $(pg_dump --version | awk '{print $3}'))"
+    gpg --batch --quiet --import /keys/public.asc
+    fpr=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10; exit}')
+    [ -n "$fpr" ] || { echo "backup: no usable public key in /keys/public.asc"; exit 1; }
+    echo "backup: encrypting to key $fpr"
+
+    # PGHOST, PGUSER and PGPASSWORD come from the environment (Secret keycloak-db).
+    pg_dump --format=custom --no-owner --dbname keycloak --file "$work/keycloak.dump"
+
+    # The archive must be readable and must contain the identity tables, or it is not a backup.
+    pg_restore --list "$work/keycloak.dump" > "$work/toc.txt"
+    for table in user_entity credential realm; do
+      grep -q "TABLE DATA public $table " "$work/toc.txt" || { echo "backup: the dump has no data for table $table"; exit 1; }
+    done
+    echo "backup: dump verified ($(grep -c 'TABLE DATA' "$work/toc.txt") tables with data, $(stat -c %s "$work/keycloak.dump") bytes before encryption)"
+
+    gpg --batch --yes --trust-model always --recipient "$fpr" --cipher-algo AES256 \
+        --compress-algo none --output "$BACKUP_DIR/$name.partial" --encrypt "$work/keycloak.dump"
+    sum=$(sha256sum "$BACKUP_DIR/$name.partial" | awk '{print $1}')
+    printf '%s  %s\n' "$sum" "$name" > "$BACKUP_DIR/$name.sha256"
+    mv "$BACKUP_DIR/$name.partial" "$BACKUP_DIR/$name"
+    echo "backup: wrote $name ($(stat -c %s "$BACKUP_DIR/$name") bytes) sha256 $sum"
+
+    # Keep the newest $KEEP backups. Names sort by time. Runs only after a successful backup.
+    ls -1 "$BACKUP_DIR"/keycloak-*.dump.gpg | sort | head -n "-$KEEP" | while read -r old; do
+      echo "backup: removing $(basename "$old") (older than the newest $KEEP)"
+      rm -f "$old" "$old.sha256"
+    done
+    find "$BACKUP_DIR" -name '*.partial' -mmin +60 -delete
+    echo "backup: $(ls -1 "$BACKUP_DIR"/keycloak-*.dump.gpg | wc -l) backup(s) on the volume"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: postgres-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  schedule: "30 2 * * *"
+  timeZone: "Etc/UTC"
+  # Never two backups at once, and a missed start (cluster down at 02:30) still runs for an hour.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres-backup
+        app.kubernetes.io/part-of: hospital-iam
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: postgres-backup
+            app.kubernetes.io/component: backup
+            app.kubernetes.io/part-of: hospital-iam
+        spec:
+          serviceAccountName: postgres-backup
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          # User 999 is "postgres" in the official image. fsGroup makes the backup volume
+          # writable for it. Together with the container settings below the pod meets the
+          # "restricted" Pod Security level.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "/scripts/backup.sh"]
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGPORT
+                  value: "5432"
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: keycloak-db
+                      key: KC_DB_USERNAME
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: keycloak-db
+                      key: KC_DB_PASSWORD
+                - name: BACKUP_DIR
+                  value: /backup
+                - name: KEEP
+                  value: "7"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                - name: work
+                  mountPath: /work
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+                - name: keys
+                  mountPath: /keys
+                  readOnly: true
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: backup-data
+            # Memory-backed: the plaintext dump never touches the node's disk. It counts
+            # against the container's memory limit, so sizeLimit stays well below it.
+            - name: work
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Mi
+            - name: script
+              configMap:
+                name: postgres-backup-script
+                defaultMode: 0555
+            - name: keys
+              secret:
+                secretName: backup-gpg-public

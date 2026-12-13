@@ -6,7 +6,6 @@
 #   Deployment nginx             unprivileged nginx; certificate from Secret hospital-tls
 #   Service    nginx             NodePort 30443 (HTTPS) and 30080 (HTTP redirect); kind maps
 #                                them to host ports 443 and 80 (k8s/cluster/kind-config.yaml)
-# Keep the image identical to NGINX_IMAGE in versions.env.
 apiVersion: v1
 kind: ConfigMap
 metadata:
