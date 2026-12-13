@@ -5,8 +5,9 @@ process. Everything here uses fictional users and data. It describes the system 
 run on branch `part2` (README, "Running the Phase 1 images"). The single-container
 Part 1 system is on the `part1-complete` tag. The Kubernetes cluster foundation
 (Part 2, Phase 2), the PostgreSQL and Keycloak deployment (Part 2, Phase 3) and the
-sample application, proxy and network policies (Part 2, Phase 4) are checked separately,
-in the last three sections; they do not need the containers described here.
+sample application, proxy and network policies (Part 2, Phase 4), and the backups, the restore
+drill and the Keycloak upgrade (Part 2, Phase 5) are checked separately, in the last four
+sections; they do not need the containers described here.
 
 ## Before you begin
 
@@ -642,3 +643,168 @@ back in silently; a user whose account was disabled gets the sign-in form (test 
 | `verify_phase4.sh` warns about error lines in the proxy log | Refusals by the admin allow-list are not counted. Show the others with `k -n hospital-iam logs deploy/nginx \| grep -E '\[(emerg\|alert\|crit\|error)\]'` |
 | `test_isolation.sh` reports a "blocked" path as open | A policy is missing or Calico is not enforcing it: `k -n hospital-iam get networkpolicy` and `bash scripts/test_netpol.sh` |
 | `test_sso.py` stops with `Could not open a port-forward` | `kubectl` cannot reach the cluster or the `keycloak` pod is not running. Set `KEYCLOAK_ADMIN_URL` to the address of a separately started port-forward to use that instead |
+
+## Checking the backups, the restore drill and the Keycloak upgrade (Part 2, Phase 5)
+
+These checks cover the backup and upgrade tooling of the README section "Backup, restore and
+upgrade". They need the cluster of the previous section with the demo users loaded, the three
+hostnames in `/etc/hosts`, `cluster-ca.pem` in the repository root, and the backup key pair
+(`bash scripts/backup_keygen.sh`). Every terminal needs the shortcut loaded first:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+### Everything at once
+
+```bash
+bash scripts/verify_phase5.sh
+```
+
+**Expect:** `[ OK ]` lines in the sections Manifests and pinned versions, Backup objects, Backups
+on the volume, Restorability of the newest backup and Keycloak version, and a last line of
+`0 failure(s)`. A `[WARN]` line is not a failure; it names a point to look at, such as the
+newest backup being more than 36 hours old, a backup file whose mode is not 600, or the private
+key being absent from this computer (then the newest backup is not test-decrypted). A `[FAIL]`
+for "no backup on the volume" is answered by `bash scripts/backup_now.sh`. The script starts one
+short-lived pod that mounts the backup volume read-only, and, when the key is present, decrypts
+the newest backup in a temporary folder on this computer that is removed before it ends. It
+restarts nothing.
+
+### The automated tests
+
+**A. The restore drill.**
+
+```bash
+python3 scripts/test_restore.py prepare
+bash scripts/backup_now.sh
+bash scripts/backup_fetch.sh
+python3 scripts/test_restore.py after-backup
+bash scripts/restore_db.sh backups/keycloak-20261212T142544Z.dump.gpg --rebuild-volume
+python3 scripts/test_restore.py verify
+```
+
+The file name in the restore command is the one that `backup_fetch.sh` printed (here, the
+drill of 2026-12-12). The restore asks for the word `RESTORE`.
+
+**Expect:** `prepare` prints three `[ OK ]` lines (the first sign-in with authenticator enrollment
+and the forced password change, the second sign-in with only a password and a code, the realm's
+signing keys recorded) and `3 passed, 0 failed.`; `after-backup` prints one `[ OK ]` and
+`1 passed, 0 failed.`; the restore prints its steps with times, `Keycloak is ready.`, and the
+elapsed times (about 20 seconds out of service in the drill); `verify` prints five `[ OK ]` lines
+(the administrator and the admin API; the existing authenticator with no new enrollment; the
+post-backup user absent; the same signing key ids; the master realm's Frontend URL) and
+`5 passed, 0 failed.` If the restore did not run, the third line is a `[FAIL]` that
+`zz.drill.postbackup` still exists. The test users are named `zz.drill.<name>`; `python3
+scripts/test_restore.py cleanup` removes them and the state file `backups/restore-drill-state.json`.
+
+**B. An upgrade.** With the drill user in place, take and copy a backup, then upgrade and check:
+
+```bash
+bash scripts/backup_now.sh
+bash scripts/backup_fetch.sh
+bash scripts/set_keycloak_version.sh 26.8.2 0.8.0
+bash scripts/build_keycloak_image.sh
+k apply -f k8s/base/keycloak.yaml
+k -n hospital-iam rollout status deploy/keycloak --timeout=600s
+k -n hospital-iam logs deploy/keycloak | grep -iE "Keycloak 26|Updating database|Migrat"
+bash scripts/verify_phase5.sh
+python3 scripts/test_restore.py verify
+python3 scripts/test_sso.py grid
+```
+
+**Expect:** the build prints `The image reports: Keycloak 26.8.2` and `The node has
+hospital-iam-keycloak:0.8.0.`; the log shows `Keycloak 26.8.2 on JVM`, `Updating database` and,
+for a minor upgrade, `Migrating older model to 26.8.0` and `to 26.8.2`, each followed by
+`migrated realm master` and `migrated realm hospital` lines (a patch upgrade shows no
+`Migrating` line); `verify_phase5.sh` ends `0 failure(s)`, `test_restore.py verify` ends
+`5 passed, 0 failed.` and `grid` ends `20 passed, 0 failed.`
+
+**C. A rollback.** The restore uses the backup taken before the upgrade, and the repository
+names the old image first:
+
+```bash
+bash scripts/set_keycloak_version.sh 26.7.5 0.7.1
+bash scripts/restore_db.sh backups/keycloak-20261212T161259Z.dump.gpg
+k -n hospital-iam logs deploy/keycloak | grep -iE "Keycloak 26|Updating database|Migrat"
+python3 scripts/test_restore.py verify
+bash scripts/verify_phase5.sh
+```
+
+**Expect:** `Keycloak is ready.` after about 10 seconds out of service; the log reports
+`Keycloak 26.7.5` and no `Migrating older model` line; `5 passed, 0 failed.` and `0 failure(s)`.
+
+### One part at a time
+
+**D. The backup objects.**
+
+```bash
+k -n hospital-iam get cronjob,pvc,networkpolicy
+k -n hospital-iam get secret backup-gpg-public -o jsonpath='{.data.public\.asc}' | base64 --decode | head -1
+```
+
+**Expect:** CronJob `postgres-backup` with schedule `30 2 * * *` and `SUSPEND False`; claim
+`backup-data` `Bound` with capacity 2Gi; six NetworkPolicies, among them
+`allow-postgres-from-backup`; the first line of the key is `-----BEGIN PGP PUBLIC KEY BLOCK-----`.
+
+**E. The private key is not in the cluster.**
+
+```bash
+k -n hospital-iam get secret backup-gpg-public -o jsonpath='{.data.public\.asc}' | base64 --decode | grep -c 'PRIVATE KEY'
+```
+
+**Expect:** `0`.
+
+**F. A backup is encrypted and intact.**
+
+```bash
+bash scripts/backup_now.sh
+bash scripts/backup_fetch.sh
+f=$(ls -1 backups/keycloak-*.dump.gpg | tail -1)
+head -c 5 "$f" | od -c | head -1
+(cd backups && shasum -a 256 -c "$(basename "$f").sha256")
+```
+
+**Expect:** a log ending `backup: N backup(s) on the volume` and `Backup finished.`; `Copied
+backups/keycloak-<time>.dump.gpg ... SHA-256 matches`; the first five bytes are not the letters
+`PGDMP` (an unencrypted dump starts with them); `keycloak-<time>.dump.gpg: OK`.
+
+**G. A backup can be read with the private key.**
+
+```bash
+bash scripts/backup_decrypt.sh "$f" /tmp/check.dump
+head -c 5 /tmp/check.dump; echo
+rm -f /tmp/check.dump
+```
+
+**Expect:** `Decrypted to /tmp/check.dump (<bytes> bytes).` and `PGDMP`. The decrypted file holds
+password hashes and authenticator secrets, which is why the last command removes it.
+
+**H. The version is the same everywhere.**
+
+```bash
+grep ^KEYCLOAK_ versions.env
+k -n hospital-iam get deploy keycloak -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+k -n hospital-iam exec postgres-0 -c postgres -- psql -U keycloak -d keycloak -Atc "select version from migration_model order by update_time desc limit 1"
+k -n hospital-iam logs deploy/keycloak | grep -o "Keycloak 26[0-9.]* on JVM" | tail -1
+```
+
+**Expect:** the version in `versions.env`, the image tag in the Deployment, the database's
+migration version and the server's log line all name the same Keycloak version.
+
+### Troubleshooting the backups and the upgrade
+
+| Symptom | Cause and fix |
+|---|---|
+| `verify_phase5.sh` says `versions.env and .env must both exist` | Run it from the repository root; `.env` is the git-ignored file of Part 2, Phase 2 |
+| `[FAIL] volume claim backup-data reads 'Pending'` | The claim binds when something first uses it. Run `bash scripts/backup_now.sh` |
+| `CronJob postgres-backup does not exist` | The manifests were not applied: `k apply -k k8s/base` |
+| `[WARN] the private key ... is not on this computer` | The key pair is in `~/.hospital-iam-backup/` (or `BACKUP_KEY_DIR`). Without it a backup cannot be test-decrypted or restored |
+| `backup_now.sh` reports `The backup FAILED` | The Job's log is printed above the message. `no usable public key` means the Secret `backup-gpg-public` is missing (`bash scripts/backup_keygen.sh`); a `pg_dump` error means the database cannot be reached (`k -n hospital-iam get pods`, `k -n hospital-iam get networkpolicy`) |
+| `restore_db.sh` says the SHA-256 does not match | The copy is damaged. Fetch it again with `bash scripts/backup_fetch.sh <file name>`, or use the previous backup |
+| `Decryption failed (wrong key for this file, or the file is damaged)` | The backup was encrypted to another key pair, for example before `backup_keygen.sh --force`. Point `BACKUP_KEY_DIR` at the folder with the old key |
+| `test_restore.py` says `restore-drill-state.json not found` | `prepare` has not been run, or `cleanup` was run. The drill starts again at `prepare` |
+| `test_restore.py verify` fails on `zz.drill.postbackup` | The restore did not run or used a backup taken after that user was created. Check the file name that was given to `restore_db.sh` |
+| `set_keycloak_version.sh` reports `Cannot write` | The file named in the message is read-only. `ls -lO` on the three files shows whether a permission or a flag is the cause; nothing was changed |
+| `kind load docker-image` fails | `build_keycloak_image.sh` then loads a single-platform archive by itself. If that fails too, check that the cluster's node container is running (`docker ps`) |
+| After an upgrade, sign-in fails with HTTP 500 | The image is older than the database's schema. Restore the backup taken before the upgrade (`docs/upgrade.md`, section 7) |

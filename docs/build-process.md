@@ -2329,3 +2329,351 @@ upgrade and the runbooks are not done.
   backup already carries it.
 - *The Keycloak and PostgreSQL containers still have writable root filesystems,* as noted
   after Phase 3. The application and nginx do not.
+
+---
+
+## Part 2, Phase 5: Backup, restore and upgrade
+
+### Goal
+
+Be able to lose the identity database and get it back, and move Keycloak to a newer version
+without losing users or authenticator enrollments. The backups are taken by the cluster
+itself, nightly and encrypted. The restore is proven by a drill that a user would notice
+(an enrolled authenticator still works). Two upgrades and a rollback are performed on the
+running system, not only described. The procedures are written in `docs/backup-restore.md`
+and `docs/upgrade.md`; this section records how they were arrived at and what the runs showed.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-12 |
+| Cluster | As built in Part 2, Phases 2 to 4 (Kubernetes v1.36.4, Calico v3.33.0) |
+| PostgreSQL | 17.12, the image `POSTGRES_IMAGE` in `versions.env`; the backup Job runs the same image |
+| Keycloak at the start | 26.7.4, image `hospital-iam-keycloak:0.7.0` |
+| Keycloak after the patch upgrade | 26.7.5 (released 2026-09-30), image `hospital-iam-keycloak:0.7.1`, base digest `sha256:37dbaf6f0722...` |
+| Keycloak at the end | 26.8.2 (released 2026-11-05), image `hospital-iam-keycloak:0.8.0`, base digest `sha256:b12c63c23040...` |
+| Backup encryption | GnuPG, RSA 4096 key pair; public key fingerprint `FD552FC59A7547ECB8FCC752E3A8EE0CC7007FF0` |
+| New objects in the cluster | ServiceAccount `postgres-backup`, PVC `backup-data` (2 Gi), ConfigMap `postgres-backup-script`, CronJob `postgres-backup`, Secret `backup-gpg-public`, NetworkPolicy `allow-postgres-from-backup` |
+
+### Decisions
+
+**1. The backup is a CronJob that runs the server's own image.**
+`k8s/base/backup.yaml` defines the ServiceAccount, the volume claim, a ConfigMap holding the
+backup script and the CronJob. The Job uses `POSTGRES_IMAGE` (the same tag and digest as the
+server), so `pg_dump` always has the server's major version; `scripts/verify_phase5.sh` fails
+if the two differ. The schedule is `30 2 * * *` in `Etc/UTC`, with `concurrencyPolicy:
+Forbid` (two backups never run at once), `startingDeadlineSeconds: 3600` (a run missed
+because the cluster was off still happens within the hour), `backoffLimit: 1` and
+`activeDeadlineSeconds: 900`. The last three successful and the last three failed Jobs are
+kept. A manual backup is the same Job created from the CronJob
+(`kubectl create job --from=cronjob/postgres-backup`, wrapped by `scripts/backup_now.sh`), so
+a manual and a nightly backup cannot differ.
+
+**2. The Job has the permissions of a backup and nothing more.**
+It runs as user 999 (`postgres` in the official image) with the settings of the `restricted`
+Pod Security level, a read-only root filesystem, all capabilities dropped and no Kubernetes API
+token; its ServiceAccount has no permissions and `automountServiceAccountToken: false`. It
+connects to PostgreSQL as Keycloak's own database role (Secret `keycloak-db`), which can read
+the database it owns; the superuser password is not given to it. Resources: requests of 50m
+CPU and 128 Mi, limits of 500m CPU and 512 Mi. The writable places are the backup volume and
+`/work`, an `emptyDir` with `medium: Memory` limited to 256 Mi, so the plaintext dump never
+reaches the node's disk (it counts against the memory limit, which is why the volume is limited
+to half of it).
+
+**3. A dump is checked, then encrypted to a key whose private half is not in the cluster.**
+The script (`backup.sh` in the ConfigMap) runs `pg_dump --format=custom --no-owner`, then
+reads the archive back with `pg_restore --list` and requires data for `user_entity`,
+`credential` and `realm`; an unreadable or empty dump fails the Job and nothing is kept. It
+then encrypts the dump with GnuPG to the public key in Secret `backup-gpg-public`, writes the
+result as `.partial`, records its SHA-256 in a `.sha256` file and renames both into place, so a
+half-written file is never mistaken for a backup. Files are created with `umask 077`.
+
+- *Why a public key.* The Job can encrypt but cannot decrypt, so anyone who controls the
+  namespace, the Job included, can make new backups but cannot read any. The private key, `~/.hospital-iam-backup/backup-private.key` (mode 600), is created by
+  `scripts/backup_keygen.sh` on the workstation, and only the public half is sent to the
+  cluster; the script refuses to send a file that contains private key material.
+- *Why GnuPG.* It is already in the PostgreSQL image, so no further image has to be pinned and
+  the key pair is generated inside the same image. `backup_keygen.sh` also checks that every
+  tool the Job uses exists in the image, so a missing tool shows up when the key is created and
+  not at 02:30.
+- *No passphrase on the private key,* so that a restore in an incident needs no second secret.
+  It is a limitation (below).
+
+**4. The backups live on a volume of their own, and the newest seven are kept.**
+`backup-data` is a 2 Gi claim separate from `data-postgres-0`. After a successful backup the
+script removes all but the newest seven (`KEEP=7`; names sort by time), so a Job that fails
+never reduces the set. A dump is about 0.27 MB, so seven use a fraction of one percent of the
+volume. On kind both volumes are directories on the same node, so this is a second volume and
+not a second failure domain; the copy that `scripts/backup_fetch.sh` makes on the workstation
+is the only one outside the cluster.
+
+**5. One more ingress policy lets the Job reach the database.**
+`k8s/base/networkpolicies.yaml` gains `allow-postgres-from-backup`: pods labelled
+`app.kubernetes.io/name: postgres-backup` may connect to PostgreSQL on port 5432. Policies are
+additive, so it sits beside `allow-postgres-from-keycloak` and does not widen it. There are now
+six policies.
+
+**6. Backups are read through a short-lived read-only pod.**
+`scripts/backup_fetch.sh` starts a pod named `backup-reader` that mounts `backup-data` read-only
+(same security settings as the Job), lists or copies a file out through `kubectl exec`, checks
+the copy's SHA-256 against the recorded value and removes the pod when it ends. It never
+connects to PostgreSQL, so it needs no network rule; `verify_phase5.sh` uses it too.
+
+**7. A restore goes into an empty database, in one transaction.**
+`scripts/restore_db.sh` decrypts on the workstation (through Docker, with the pinned image),
+scales Keycloak to zero, empties the database, copies the dump into the PostgreSQL pod, runs
+`pg_restore --no-owner --exit-on-error --single-transaction`, applies
+`k8s/base/keycloak.yaml` and waits for the rollout. It checks the backup's SHA-256 first,
+asks for the word `RESTORE` unless `--yes` is given, and removes every decrypted copy when it
+ends. There are two ways to empty the database:
+
+- *Default:* `DROP DATABASE keycloak WITH (FORCE)` and `CREATE DATABASE keycloak OWNER keycloak`.
+  This is the mode for damaged data and for a rollback.
+- *`--rebuild-volume`:* delete the StatefulSet (with foreground cascade) and the claim
+  `data-postgres-0`, then apply `k8s/base/postgres.yaml` again, which starts a new server whose
+  init script creates the role and the database. This is the "database server lost" case of the
+  roadmap's drill.
+
+The roadmap's command restores with `pg_restore --clean --if-exists` into the existing
+database. That was tried first, against a scratch PostgreSQL server: restoring an older dump
+over a database that a newer Keycloak had migrated left the newer tables in place, logged 11
+ignored errors, and the next start of the newer Keycloak failed with `column ip.organization_id
+does not exist`. Restoring into a database created for the purpose is the only way to be sure
+nothing of a newer schema survives, which a rollback requires, so neither mode uses `--clean`.
+The script starts Keycloak from the manifest and not from the image that was running, so what
+runs after a restore is what the repository says; it prints that image before it starts.
+
+**8. The restore drill is checked the way a user would notice.**
+`scripts/test_restore.py` has four commands. `prepare` creates the user `zz.drill.nurse`, signs
+in over HTTPS through the real flow (password, authenticator enrollment, forced password
+change), signs in again with only a password and a code, and records the realm's signing key ids
+in `backups/restore-drill-state.json` (mode 600, git-ignored). `after-backup` creates
+`zz.drill.postbackup`, the user the restore must remove. `verify` checks five things: the
+administrator and the admin API; the existing authenticator (the sequence `login`, `otp`,
+application, with no enrollment or password change); the absence of the post-backup user; the
+signing key ids; the master realm's Frontend URL. `cleanup` removes the users and the state
+file. The same `prepare` and `verify` pair is used around each upgrade, so the enrollment
+survives-or-not question is asked at every step.
+
+**9. One file decides the Keycloak version, and a script changes every place that repeats it.**
+`versions.env` holds `KEYCLOAK_VERSION`, `KEYCLOAK_IMAGE` (official image, tag and digest) and
+`KEYCLOAK_LOCAL_IMAGE` (the locally built tag). `keycloak/Dockerfile` now takes its base from
+`ARG KEYCLOAK_IMAGE`, whose default equals the pin, in both `FROM` lines;
+`scripts/build_keycloak_image.sh` passes the value from `versions.env` as a build argument,
+checks with `kc.sh --version` that the image reports `KEYCLOAK_VERSION`, loads the image into
+the node (falling back to a single-platform archive if `kind load docker-image` fails) and
+confirms the node has it. `scripts/set_keycloak_version.sh VERSION TAG` pulls the official
+image, reads its digest and changes exactly these places: the three keys of `versions.env`, the
+Dockerfile's `ARG` default and the `image:` line of `k8s/base/keycloak.yaml`. It checks that all
+three files can be written before it changes any. Old images stay in Docker and on the node,
+which is what lets a rollback run without a rebuild. `verify_phase5.sh` fails if the pins, the
+Dockerfile, the manifest, the running Deployment, the server log and the database schema do not
+all name the same version.
+
+**10. An upgrade begins with a backup, and a rollback is a restore.**
+Once a newer Keycloak has migrated the database, the older image cannot be assumed to run
+against it (Observations). The pre-upgrade backup is therefore the first step of the upgrade
+procedure and the means of rollback. The policy, the checklist and the procedure are in
+`docs/upgrade.md`.
+
+### Process
+
+All commands run from the repository root, with `. scripts/k8s_env.sh` sourced in each
+terminal.
+
+1. Create the key pair, deploy the backup objects and take the first backup:
+
+   ```bash
+   bash scripts/backup_keygen.sh
+   k apply -k k8s/base
+   bash scripts/backup_now.sh
+   bash scripts/backup_fetch.sh --list
+   bash scripts/verify_phase5.sh
+   ```
+
+2. Restore drill: prepare the test user, take and copy a backup, create the post-backup user,
+   restore into a new database server, verify:
+
+   ```bash
+   python3 scripts/test_restore.py prepare
+   bash scripts/backup_now.sh
+   bash scripts/backup_fetch.sh
+   python3 scripts/test_restore.py after-backup
+   bash scripts/restore_db.sh backups/keycloak-20261212T142544Z.dump.gpg --rebuild-volume
+   python3 scripts/test_restore.py verify
+   ```
+
+3. Patch upgrade, 26.7.4 to 26.7.5, after a backup taken at 26.7.4:
+
+   ```bash
+   bash scripts/backup_now.sh
+   bash scripts/backup_fetch.sh
+   bash scripts/set_keycloak_version.sh 26.7.5 0.7.1
+   bash scripts/build_keycloak_image.sh
+   k apply -f k8s/base/keycloak.yaml
+   k -n hospital-iam rollout status deploy/keycloak --timeout=420s
+   k -n hospital-iam logs deploy/keycloak | grep -iE "Keycloak 26|Updating database|Migrat"
+   bash scripts/verify_phase5.sh
+   python3 scripts/test_restore.py verify
+   python3 scripts/test_sso.py grid
+   python3 scripts/test_sso.py admin
+   ```
+
+4. Minor upgrade, 26.7.5 to 26.8.2, after a backup taken at 26.7.5: the same commands with
+   `set_keycloak_version.sh 26.8.2 0.8.0`.
+
+5. Rollback: point the repository at the old image, restore the backup taken at 26.7.5 and run
+   the checks of step 3:
+
+   ```bash
+   bash scripts/set_keycloak_version.sh 26.7.5 0.7.1
+   bash scripts/restore_db.sh backups/keycloak-20261212T161259Z.dump.gpg
+   ```
+
+6. Finish on 26.8.2: set the pins again (the image is already on the node, so no build), apply,
+   run `verify_phase5.sh`, `verify_phase4.sh` and `test_restore.py verify`, remove the drill
+   users with `test_restore.py cleanup` and take a last backup:
+
+   ```bash
+   bash scripts/set_keycloak_version.sh 26.8.2 0.8.0
+   k apply -f k8s/base/keycloak.yaml
+   bash scripts/verify_phase5.sh
+   bash scripts/verify_phase4.sh
+   python3 scripts/test_restore.py verify
+   python3 scripts/test_restore.py cleanup
+   bash scripts/backup_now.sh
+   ```
+
+### Issues encountered
+
+**The first verification after a restore reported 4 passed and 1 failed.** The restore command
+had been given a placeholder in place of the file name, so the shell treated it as a
+redirection and the restore never ran. `test_restore.py verify` reported that
+`zz.drill.postbackup` still existed, because the database had not been restored, and the other
+four checks passed. The check had done its work: a restore that does not happen cannot pass.
+The restore was run with the real file name
+(`backups/keycloak-20261212T142544Z.dump.gpg`) and `verify` then reported 5 passed.
+
+**`set_keycloak_version.sh` stopped with `PermissionError` on `versions.env`.** `versions.env`
+could not be written on the workstation, and nothing had been changed. The script was
+extended to test that all three files are writable before it changes any, and to say how to
+look at the cause (`ls -lO`, then `chmod u+w` or `chflags nouchg`). After the file was made
+writable the script ran and changed all five places. The build and apply that were run
+straight after the failed attempt used the unchanged pins, so they rebuilt and re-applied
+`0.7.0` with no effect on the running system.
+
+### Observations
+
+- *The patch upgrade changed no model version.* Starting 26.7.5 on the 26.7.4 database printed
+  `Updating database. Using changelog META-INF/jpa-changelog-master.xml` and no
+  `Migrating older model` line (no realm was migrated); the server reported `Keycloak 26.7.5
+  on JVM (powered by Quarkus 3.33.4)`.
+- *The minor upgrade migrated both realms, twice over.* Starting 26.8.2 printed
+  `Migrating older model to 26.8.0` and `Migrating older model to 26.8.2`, each followed by
+  `migrated realm master to <version>` and `migrated realm hospital to <version>`; the
+  migration took about 2.6 seconds (16:17:27.165 to 16:17:29.798 UTC), the JVM reported ready
+  3.4 seconds after it started (Quarkus 3.40.1.1), and the pod was Ready about 16 seconds
+  after its creation in the second run. The dump of the migrated database has 101 tables with
+  data; the dump before it had 100.
+- *Dump sizes.* A dump of the drill database was 267907 bytes before encryption and 268505
+  after (about 600 bytes of overhead); the encrypted backups grew from 266142 to 283430 bytes over
+  the day as the test activity added rows.
+- *Restore times.* With `--rebuild-volume`, Keycloak was out of service for 21 seconds (14 for
+  the database, 7 for Keycloak to become ready); in the default mode, for 10 seconds (4 and 6).
+  The drill's backup was 5 minutes old when the restore started, and the rollback's backup
+  12 minutes 46 seconds old.
+- *The restore keeps the master realm's Frontend URL.* Part 2, Phase 4 noted that a database
+  recreated from scratch needs `set_admin_frontend_url.py` run again; after a restore the check
+  for it passed with no extra step, because the setting is in the database.
+- *Rollback without a restore does not work.* In a test outside the cluster (a scratch
+  PostgreSQL server and Keycloak distributions of both versions), 26.7.4 started against a
+  database migrated by 26.8.2: the health check stayed up and the admin API answered, but every
+  sign-in returned HTTP 500, because the 26.8 migration had removed a column that 26.7 reads.
+  Restoring the backup taken before the upgrade and starting the old version, or upgrading again,
+  both worked. This was the reason to rehearse the rollback with a restore on the cluster.
+- *A health blip with no cause found.* Fifty-five minutes after the 26.7.5 pod started
+  (15:52:05 UTC), its log reported `Unable to check the cluster health because no coordinator
+  has been found`, and the next health report listed `Keycloak cluster health check` as down.
+  Ten minutes later the pod was `1/1 Running` with no restart, the Service had its endpoint, and
+  the discovery table `jgroups_ping` held one row: this pod, marked coordinator, last updated in
+  the minute of the query. No report followed, and the same search of the log of the first
+  26.8.2 pod found nothing. Keycloak's documentation calls a missing coordinator a temporary
+  situation. Whether any sign-in failed during the interval was not checked.
+- *Release notes.* 26.8.2 was the newest release found on 2026-12-12. 26.8.1 and 26.8.2 carry
+  security fixes that no 26.7 release has (no 26.7.6 had been released), which is why the end
+  state is 26.8.2. The 26.8 changes that touch this system are reviewed in `docs/upgrade.md`, section 9.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Manifests and pins | The backup Job meets the `restricted` level (no admission warning); its image equals `POSTGRES_IMAGE`; `KEYCLOAK_IMAGE` is pinned by digest and matches `KEYCLOAK_VERSION`; the Dockerfile default equals `KEYCLOAK_IMAGE`; the manifest uses `KEYCLOAK_LOCAL_IMAGE` |
+| Backup objects | CronJob `postgres-backup` at 02:30 UTC, `Forbid`, not suspended; ServiceAccount mounts no token; claim `backup-data` is Bound (2 Gi); Secret `backup-gpg-public` holds a public key and no private key is in the cluster; the NetworkPolicy exists |
+| Backups on the volume | Six files at the end (the newest seven are kept); the newest is encrypted (no `PGDMP` header), its SHA-256 matches, its mode is 600, it decrypts on the workstation with the private key and `pg_restore` reads 101 tables with data |
+| Restore drill (`--rebuild-volume`) | `prepare` 3 passed; `verify` 5 passed after the restore: the existing authenticator worked with no new enrollment, the post-backup user was gone, the signing key ids and the master realm's Frontend URL were unchanged. Keycloak out of service 21 s |
+| Patch upgrade 26.7.4 to 26.7.5 | The log shows 26.7.5 and no realm migration; `verify_phase5.sh` 0 failures; `test_restore.py verify` 5 passed; `test_sso.py grid` 20 passed; `test_sso.py admin` 6 passed |
+| Minor upgrade 26.7.5 to 26.8.2 | Both realms migrated to 26.8.0 and 26.8.2; the same four checks: 0 failures, 5 passed, 20 passed, 6 passed |
+| Rollback to 26.7.5 | Restore of the backup taken at 26.7.5 in the default mode: Keycloak out of service 10 s; log shows 26.7.5 and no migration; `test_restore.py verify` 5 passed; `grid` 20 passed; `verify_phase5.sh` 0 failures |
+| End state, 26.8.2 | Upgrade repeated on the restored database with the same migration lines; `verify_phase5.sh` 0 failures; `verify_phase4.sh` 0 failures (the earlier phases still hold, including the isolation checks, 16 passed); drill users removed; a last backup taken (101 tables with data) |
+
+### State at the end of Part 2, Phase 5
+
+```
+hospital-iam/
+  versions.env              Keycloak pins now 26.8.2 and hospital-iam-keycloak:0.8.0
+  keycloak/
+    Dockerfile              base image through ARG KEYCLOAK_IMAGE (default equals the pin)
+  k8s/base/
+    backup.yaml             ServiceAccount, PVC backup-data, ConfigMap postgres-backup-script, CronJob postgres-backup
+    keycloak.yaml           image hospital-iam-keycloak:0.8.0
+    networkpolicies.yaml    now six policies
+    kustomization.yaml      now lists eight manifests
+  scripts/
+    backup_keygen.sh  backup_lib.sh  backup_now.sh  backup_fetch.sh  backup_decrypt.sh
+    restore_db.sh  test_restore.py
+    set_keycloak_version.sh  build_keycloak_image.sh
+    verify_phase5.sh
+  docs/
+    backup-restore.md
+    upgrade.md
+  backups/                  git-ignored: copies of encrypted backups and the drill's state file
+```
+
+In the cluster, Keycloak runs 26.8.2 (image `hospital-iam-keycloak:0.8.0`; `0.7.0` and `0.7.1`
+remain on the node), the CronJob takes an encrypted backup every night, and the volume holds
+six. On the workstation, the private key is in `~/.hospital-iam-backup/`. The runbooks, the
+hardening and the requirements mapping are not done.
+
+### Limitations
+
+- *The backups share the cluster's failure domain.* The backup volume is on the same node as
+  the database, and a deleted cluster takes both. The copies in `backups/` are on the same
+  computer. Real deployments copy backups to separate storage.
+- *The private key has no passphrase* and is a file on the workstation; anyone who has it can
+  read every backup. Its loss makes every backup unreadable.
+- *The recovery point is up to a day.* A nightly dump loses everything since the last backup.
+  Point-in-time recovery would need continuous archiving, which is not set up.
+- *Nothing alerts on a failed or missing backup.* `verify_phase5.sh` reports the newest backup's
+  age and a failed Job stays in the history, but only someone who looks sees either.
+- *A backup does not record the Keycloak version that wrote it.* The version has to be matched
+  from the time in the file name. Restoring a backup under an older Keycloak than the one that
+  wrote it must be avoided.
+- *The backup runs as Keycloak's database role,* which can also write to the database; a role
+  limited to reading was not created.
+- *Every upgrade is an outage.* One replica and the `Recreate` strategy; the outage was timed
+  once (16 seconds from the pod's creation to Ready) and not for the patch upgrade or the
+  first minor upgrade.
+- *A rollback loses the changes made after the pre-upgrade backup.*
+- *Brute-force lockout was not repeated on 26.8.2.* Keycloak 26.8 stores its counters in the
+  database; the realm settings are unchanged and the sign-in and role checks pass.
+- *The 26.8 defaults that were not used were not switched off.* The SCIM API and client secret
+  rotation are on by default in 26.8; the hospital realm has `scimApiEnabled` false.
+- *The whole-cluster restore, a larger database and the upgrades of Kubernetes, Calico,
+  cert-manager and PostgreSQL were not rehearsed.*
+- *The health blip above has no established cause.* The server runs its clustering layer (JGroups
+  discovery through the database) with a single member; whether that is wanted is a question for
+  the hardening phase.
+- *The upgrade rollback test that showed sign-in failures was run outside the cluster.* The
+  cluster rehearsal restored the backup, as the procedure says, and did not first run the old
+  image against the migrated database.

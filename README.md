@@ -26,10 +26,12 @@ roles.
 - Final deployment as separate workloads on a local Kubernetes (kind) cluster:
   Keycloak, PostgreSQL, the sample applications, and an nginx reverse proxy
   handling TLS
-- Documentation still to come: onboarding and offboarding runbooks,
-  backup/restore, Keycloak upgrade procedure, and a mapping of design decisions
-  (MFA, audit logging, RBAC) to HIPAA-style access-control and audit
-  requirements
+- Nightly encrypted backups of the identity database, a rehearsed restore, and
+  rehearsed Keycloak upgrades with a rollback (`docs/backup-restore.md` and
+  `docs/upgrade.md`)
+- Documentation still to come: onboarding and offboarding runbooks, and a
+  mapping of design decisions (MFA, audit logging, RBAC) to HIPAA-style
+  access-control and audit requirements
 
 ## Status
 
@@ -41,14 +43,16 @@ roles.
 | Part 2, Phase 2: kind cluster with an enforcing network plugin, Pod Security labels, local certificate authority, Secrets | Complete |
 | Part 2, Phase 3: PostgreSQL and Keycloak on Kubernetes, hospital realm imported, demo users loaded | Complete |
 | Part 2, Phase 4: sample application and nginx TLS proxy in the cluster, network policies, single sign-on and isolation tests, revocation window measured | Complete |
-| Part 2, later phases: backup and restore, Keycloak upgrade, hardening, runbooks, requirements mapping | Not started |
+| Part 2, Phase 5: encrypted nightly backups, restore drill, Keycloak patch and minor upgrades with rollback (now on 26.8.2) | Complete |
+| Part 2, later phases: hardening, runbooks, requirements mapping | Not started |
 
 The Part 1 quick start below builds Part 1 as tagged (`git checkout part1-complete`).
 The current images are run as described under "Running the Phase 1 images", and the
 cluster foundation is built as described under "Building the cluster foundation",
 PostgreSQL and Keycloak are deployed as described under "Deploying PostgreSQL and Keycloak",
 and the sample application, the proxy and the network policies as described under
-"Deploying the application, proxy and network policies". Part 2
+"Deploying the application, proxy and network policies", and backup, restore and
+the Keycloak upgrade as described under "Backup, restore and upgrade". Part 2
 changes are recorded in `docs/build-process.md` under "Part 2: Kubernetes
 deployment".
 
@@ -88,7 +92,7 @@ runs.
 
 | Component | Version |
 |---|---|
-| Keycloak | 26.7.4 (unchanged from Part 1) |
+| Keycloak | 26.8.2 (Part 1 and the start of Part 2 used 26.7.4; upgraded in Phase 5 through the patch release 26.7.5) |
 | kind / Kubernetes node image | v0.33.0 / `kindest/node` v1.36.4 |
 | Calico (NetworkPolicy enforcement) | v3.33.0 |
 | cert-manager | v1.21.3 |
@@ -98,9 +102,10 @@ runs.
 | gunicorn (application image) | 23.0.0 on Python below 3.10, 27.0.1 on 3.10 and above |
 
 Local image tags: `hospital-iam-keycloak:0.6.0` and `hospital-iam-app:0.6.0` for the
-container flow, and `hospital-iam-keycloak:0.7.0` for the cluster (the same image with the
-sample-application clients registered for HTTPS). The cluster runs the application image
-`hospital-iam-app:0.6.0` unchanged.
+container flow, and `hospital-iam-keycloak:0.8.0` for the cluster (Keycloak 26.8.2 with the
+sample-application clients registered for HTTPS; `0.7.0` and `0.7.1` were the builds on 26.7.4
+and 26.7.5). The cluster runs the application image `hospital-iam-app:0.6.0` unchanged. The
+nightly backup runs the same PostgreSQL image as the server.
 
 ## Repository layout
 
@@ -115,7 +120,7 @@ hospital-iam/
   app/             app.py, requirements.txt, Dockerfile, .dockerignore
                    (proof-of-concept sample apps)
   k8s/             cluster/kind-config.yaml, base/ (namespace.yaml, pki.yaml,
-                   postgres.yaml, keycloak.yaml, app.yaml, nginx.yaml,
+                   postgres.yaml, backup.yaml, keycloak.yaml, app.yaml, nginx.yaml,
                    networkpolicies.yaml, kustomization.yaml),
                    overlays/local/ (empty until later phases)
   nginx/           reserved; the proxy configuration is in the ConfigMaps of
@@ -124,8 +129,13 @@ hospital-iam/
                    k8s_env.sh, test_netpol.sh, create_secrets.sh, verify_phase2.sh,
                    test_restart_persistence.sh, verify_phase3.sh,
                    set_admin_frontend_url.py, test_isolation.sh, test_sso.py,
-                   verify_phase4.sh
+                   verify_phase4.sh, backup_keygen.sh, backup_lib.sh,
+                   backup_now.sh, backup_fetch.sh, backup_decrypt.sh,
+                   restore_db.sh, test_restore.py, set_keycloak_version.sh,
+                   build_keycloak_image.sh, verify_phase5.sh
+  backups/         git-ignored: encrypted backup copies and the drill's state file
   docs/            build-process.md, role-matrix.md, testing-guide.md,
+                   backup-restore.md, upgrade.md,
                    runbooks/ (empty until later phases)
   .env.example     variable names only, no values; real .env is git-ignored
   README.md
@@ -328,13 +338,14 @@ cluster-ca.pem` and repeat step 4.
 ## Deploying PostgreSQL and Keycloak (Phase 3, branch `part2`)
 
 Prerequisites: the cluster foundation from the previous section (verified with
-`scripts/verify_phase2.sh`), and `hospital-iam-keycloak:0.7.0` in `versions.env` as
-`KEYCLOAK_LOCAL_IMAGE`. Run every command from the repository root, with
+`scripts/verify_phase2.sh`), and the image tag in `versions.env` as `KEYCLOAK_LOCAL_IMAGE`
+(`hospital-iam-keycloak:0.7.0` when this phase was built, `0.8.0` after Phase 5). Run every command from the repository root, with
 `. scripts/k8s_env.sh` loaded in each terminal. The Phase 1 containers (`pg`, `keycloak`,
 `app`) are best stopped first, because they use memory that the cluster's Keycloak needs.
 
 **1. Register the sample-application clients for HTTPS, build the image and load it** into
-the cluster node. The realm file is baked into the image, so this produces the `0.7.0` tag.
+the cluster node. The realm file is baked into the image, so this produces the tag named by
+`KEYCLOAK_LOCAL_IMAGE`.
 
 ```bash
 python3 keycloak/scripts/seed_clients.py keycloak/realm/hospital-realm.json --base-url https://apps.hospital.test
@@ -458,6 +469,94 @@ measured results, including how long a disabled account keeps its access in an a
 that is already signed in. `docs/testing-guide.md` lists what each script covers and how to try
 each part by hand.
 
+## Backup, restore and upgrade (Phase 5, branch `part2`)
+
+Prerequisites: the cluster of the previous sections, running and verified with
+`scripts/verify_phase4.sh`, and Docker running (the backup key pair is made inside the pinned
+PostgreSQL image). Run every command from the repository root, with `. scripts/k8s_env.sh` loaded
+in each terminal.
+
+**1. Create the key pair and give the cluster the public key.** The private key is written to
+`~/.hospital-iam-backup/backup-private.key` (mode 600) and never enters the cluster; keep a copy
+of it somewhere other than this computer.
+
+```bash
+bash scripts/backup_keygen.sh
+```
+
+**2. Deploy the backup CronJob and its network rule.** It takes an encrypted dump of the
+identity database every night at 02:30 UTC and keeps the newest seven on a volume of its own.
+
+```bash
+k apply -k k8s/base
+k -n hospital-iam get cronjob postgres-backup
+```
+
+**3. Take a backup, copy it to this computer and check the setup.**
+
+```bash
+bash scripts/backup_now.sh
+bash scripts/backup_fetch.sh --list
+bash scripts/backup_fetch.sh
+bash scripts/verify_phase5.sh
+```
+
+**4. Run the restore drill.** It enrolls an authenticator for a test user, takes a backup,
+creates a second user, restores into a new database server and checks that the authenticator
+still works and the second user is gone. The file name in the restore command is the one that
+`backup_fetch.sh` printed in the previous command.
+
+```bash
+python3 scripts/test_restore.py prepare
+bash scripts/backup_now.sh
+bash scripts/backup_fetch.sh
+python3 scripts/test_restore.py after-backup
+bash scripts/restore_db.sh backups/keycloak-20261212T142544Z.dump.gpg --rebuild-volume
+python3 scripts/test_restore.py verify
+```
+
+**5. Upgrade Keycloak.** Take and copy a backup first, then change the pins, build, deploy and
+check. The example is the minor upgrade to 26.8.2; the patch upgrade to 26.7.5 uses the same
+commands with `26.7.5 0.7.1`.
+
+```bash
+bash scripts/backup_now.sh
+bash scripts/backup_fetch.sh
+bash scripts/set_keycloak_version.sh 26.8.2 0.8.0
+bash scripts/build_keycloak_image.sh
+k apply -f k8s/base/keycloak.yaml
+k -n hospital-iam rollout status deploy/keycloak --timeout=600s
+bash scripts/verify_phase5.sh
+python3 scripts/test_restore.py verify
+```
+
+**6. Roll back an upgrade.** A rollback is a restore of the backup taken before the upgrade, with
+the old image: once a newer Keycloak has migrated the database, the old one cannot be assumed to
+run against it.
+
+```bash
+bash scripts/set_keycloak_version.sh 26.7.5 0.7.1
+bash scripts/restore_db.sh backups/keycloak-20261212T161259Z.dump.gpg
+```
+
+**7. Remove the drill's test users** when the drill and the upgrades are done:
+
+```bash
+python3 scripts/test_restore.py cleanup
+```
+
+Since this phase, `keycloak/Dockerfile` builds on the version pinned in `versions.env`
+(`ARG KEYCLOAK_IMAGE`, whose default equals the pin). The earlier sections describe images built on
+Keycloak 26.7.4; to build that base again, pass it as a build argument:
+`docker build --build-arg KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.7.4@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c -t hospital-iam-keycloak:0.7.0 ./keycloak`.
+
+`docs/backup-restore.md` covers what is backed up, who can read it, the restore commands with
+their expected output, the measured recovery point and time, and where each item that is not in
+the database is recovered from. `docs/upgrade.md` covers the version policy, the pre-flight
+checklist, the procedure, the rollback and the review of the release notes.
+`docs/build-process.md` (Part 2, Phase 5) gives the reasoning and the measured results of the
+rehearsals, and `docs/testing-guide.md` lists what each script covers.
+
 ## Part 2 workstation checks
 
 Two scripts check the workstation and the realm. Both are run from the repository root.
@@ -483,18 +582,19 @@ and prints the realm's session and password settings as the server reports them.
 If the sign-in is refused, the script prints Keycloak's reason.
 
 The cluster has its own checks, `bash scripts/verify_phase2.sh` for the foundation,
-`bash scripts/verify_phase3.sh` for PostgreSQL and Keycloak, and `bash scripts/verify_phase4.sh`
-for the application, the proxy and the network policies, described under "Building the
-cluster foundation", "Deploying PostgreSQL and Keycloak" and "Deploying the application, proxy
-and network policies".
+`bash scripts/verify_phase3.sh` for PostgreSQL and Keycloak, `bash scripts/verify_phase4.sh`
+for the application, the proxy and the network policies, and `bash scripts/verify_phase5.sh`
+for the backups and the Keycloak version, described under "Building the cluster foundation",
+"Deploying PostgreSQL and Keycloak", "Deploying the application, proxy and network policies"
+and "Backup, restore and upgrade".
 
 ## Testing
 
 `docs/testing-guide.md` is a step-by-step walkthrough for trying out the system as
 run in "Running the Phase 1 images": the accounts to use, what to look at in the admin
 console, and ten short tests with expected results. It ends with sections on checking the
-cluster foundation, the PostgreSQL and Keycloak deployment, and the application, proxy and
-network policies.
+cluster foundation, the PostgreSQL and Keycloak deployment, the application, proxy and
+network policies, and the backups, the restore drill and the Keycloak upgrade.
 
 ## Hospital realm
 
@@ -567,3 +667,8 @@ Secrets in the `hospital-iam` namespace, one per consumer: `keycloak-admin`,
 It refuses to create anything if a value is empty or contains a character other than
 letters, digits, `.`, `_` or `-`, and it never prints a value. Kubernetes Secrets are
 base64-encoded, not encrypted; see the limitations in `docs/build-process.md`.
+
+The database backups are encrypted to a key pair made by `scripts/backup_keygen.sh`. The private
+key stays in `~/.hospital-iam-backup/` (override with `BACKUP_KEY_DIR`), outside the repository
+and outside the cluster; only the public key is in the cluster, as the Secret
+`backup-gpg-public`. The backup copies in `backups/` are encrypted and git-ignored.
