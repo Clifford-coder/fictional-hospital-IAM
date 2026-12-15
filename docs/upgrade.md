@@ -106,7 +106,9 @@ window:
 ## 5. Procedure
 
 The same steps serve a patch and a minor upgrade. The examples upgrade to 26.8.2 with the
-image tag `0.8.0`; for another version, use its number and the next tag. Tags follow the
+image tag `0.8.0`, the tag of the rehearsal in Part 2, Phase 5 (the build that runs after Part 2,
+Phase 6 is `0.8.1`, which has the same content); for another version, use its number and the
+next tag. Tags follow the
 Keycloak minor version in their middle number (`0.7.x` for 26.7, `0.8.x` for 26.8) and count
 the builds on that minor in the last number. A tag is never reused for a different build.
 
@@ -129,6 +131,15 @@ the builds on that minor in the last number. A tag is never reused for a differe
    **Expect:** `Backup finished.` and `Copied backups/keycloak-<time>.dump.gpg ... SHA-256
    matches`. Write down the file name and the version it was taken at (the change record).
    Keep the file until step 10 is complete.
+
+   Also export the logs, because the restart in step 6 replaces the pod and a pod's log is lost
+   with it (the hourly export cannot have copied what was written since its last run):
+
+   ```bash
+   bash scripts/audit_export_now.sh
+   ```
+
+   **Expect:** the Job's log ending in a line such as `{"pods": 7, "files": 5, "lines": 118}`.
 
 3. **Send the notice** (section 4) and wait for the window.
 
@@ -299,7 +310,7 @@ handed over out of band), no authorization services and no custom providers or t
 | 26.8.0, 26.8.1 | Upstream identity-provider logout, IdP mappers, X.509 and back-channel logout changes | No identity providers or X.509 |
 | 26.8.1 | StartTLS is required when enabled for email | No email is configured |
 | 26.8.2 | Admin REST tokens must carry the `kc-admin-api` scope and audience, or get 401 | Applies to the scripts. `test_sso.py admin` (6 passed) and the administrator checks of `test_restore.py verify` passed on 26.8.2 |
-| 26.8.2 | Creating or changing protocol mappers through the admin API needs realm-management permission | The scripts act as the master realm administrator |
+| 26.8.2 | Creating or changing protocol mappers through the admin API needs realm-management permission | The scripts act through the `iam-automation` client, whose roles cover the `hospital` realm and read-only access to the master realm (Part 2, Phase 6); the bootstrap administrator no longer exists |
 | 26.8.2 | SAML SOAP request limit; SAML broker and adapter checks; token-exchange expiry | No SAML or token exchange |
 
 The rehearsal ran against the real system on both versions and every check in section 5

@@ -180,6 +180,9 @@ lost with the cluster.
 3. Check that the private key is present in `~/.hospital-iam-backup/` (or in `BACKUP_KEY_DIR`).
 4. Tell the users: Keycloak is out of service while the script runs, and everything written
    after the backup is lost (section 8).
+5. Export the logs with `bash scripts/audit_export_now.sh`. The restore replaces the Keycloak
+   pod, and a pod's log is lost with the pod; the exported copy in the audit archive is not part
+   of the database and is not touched by the restore.
 
 ### 6.3 Running it
 
@@ -315,7 +318,9 @@ How to read these figures:
 | Realm structure (roles, groups, clients, password policy, flows) | `keycloak/realm/hospital-realm.json` in Git, baked into the image | Git. It is imported only into an empty database, so a restored database already carries the realm and the import does nothing | A new, empty database starts with the structure from the file but with none of the changes made since |
 | Demo users | `keycloak/demo/demo_users.json` and its loader in Git | Git, loaded into a new database with the Phase 3 loader | Only demo data; a restore brings back the users that existed at the backup |
 | Master realm Frontend URL | The database | The backup. In a new, empty database run `python3 scripts/set_admin_frontend_url.py` again | The administration console's sign-in ends at a 404 page until it is set |
-| Kubernetes Secrets (`keycloak-admin`, `keycloak-db`, `postgres-superuser`, `client-secrets`, `app-session`, `demo-users`) | The cluster, created from the git-ignored `.env` by `scripts/create_secrets.sh` | `.env`. Keep a copy outside the repository | New values must be chosen and set in the cluster and where the same value is stored elsewhere: the `keycloak` database password lives in PostgreSQL and the three client secrets live in the realm |
+| Kubernetes Secrets (`keycloak-db`, `postgres-superuser`, `client-secrets`, `app-session`, `demo-users`) | The cluster, created from the git-ignored `.env` by `scripts/create_secrets.sh` | `.env`. Keep a copy outside the repository | New values must be chosen and set in the cluster and where the same value is stored elsewhere: the `keycloak` database password lives in PostgreSQL and the three client secrets live in the realm |
+| Administrator accounts (`ivy.it.admin`, `sam.it.admin`, the break-glass account) and the `iam-automation` client | The database (master realm) | The backup. The administrators' initial passwords and the break-glass credentials are in `~/.hospital-iam-admin/` on the workstation, and the client's secret is `KC_AUTOMATION_CLIENT_SECRET` in `.env` | Keep a copy of `~/.hospital-iam-admin/` outside the repository. A database restored from a backup taken before Phase 6 holds only the bootstrap administrator, and the Phase 6 steps are run again |
+| The audit archive (volume `audit-archive`) | The cluster; the database backup does not include it | `bash scripts/audit_fetch.sh` copies it to the workstation, each file checked against its SHA-256 | Logs exported since the last copy are lost with the volume; the database keeps the sign-in events of the last 90 days and the administrator events of the last 365 |
 | Local certificate authority and the certificate `hospital-tls` | cert-manager, in the cluster; the public certificate is exported to `cluster-ca.pem` | A rebuilt cluster issues a new authority and certificates | Browsers must trust the new `cluster-ca.pem`; nothing in the database depends on it |
 | Backup private key | `~/.hospital-iam-backup/backup-private.key` on the workstation | A copy kept elsewhere, made at setup | Every existing backup becomes unreadable. Run `backup_keygen.sh --force` and take a new backup immediately |
 | Backup public key | Secret `backup-gpg-public` and `backup-public.asc` | `bash scripts/backup_keygen.sh` recreates the Secret from the file | The next backup fails with `no usable public key` until the Secret exists |

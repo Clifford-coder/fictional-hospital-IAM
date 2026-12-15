@@ -5,9 +5,10 @@ process. Everything here uses fictional users and data. It describes the system 
 run on branch `part2` (README, "Running the Phase 1 images"). The single-container
 Part 1 system is on the `part1-complete` tag. The Kubernetes cluster foundation
 (Part 2, Phase 2), the PostgreSQL and Keycloak deployment (Part 2, Phase 3) and the
-sample application, proxy and network policies (Part 2, Phase 4), and the backups, the restore
-drill and the Keycloak upgrade (Part 2, Phase 5) are checked separately, in the last four
-sections; they do not need the containers described here.
+sample application, proxy and network policies (Part 2, Phase 4), the backups, the restore
+drill and the Keycloak upgrade (Part 2, Phase 5), and the audit logging and hardening (Part 2,
+Phase 6) are checked separately, in the last five sections; they do not need the containers
+described here.
 
 ## Before you begin
 
@@ -31,7 +32,8 @@ user.
 **Administrator.** Sign in at http://localhost:8080 with the
 `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD` values from your
 `.env` file. This account belongs to Keycloak's `master` realm. A banner saying
-it is a temporary admin user is expected.
+it is a temporary admin user is expected. (This is the account of the container flow. In the
+cluster, Part 2, Phase 6 replaces it with named administrators; see the last section.)
 
 After signing in, switch to the hospital realm: open **Manage realms** at the top
 of the left sidebar and choose **hospital**. The sidebar then shows
@@ -321,14 +323,16 @@ certificate authorities and can be ignored.
 never values:
 
 ```bash
-for s in keycloak-admin keycloak-db postgres-superuser client-secrets app-session demo-users; do
+for s in keycloak-db postgres-superuser client-secrets app-session demo-users; do
   printf '%-20s' "$s"
   k -n hospital-iam get secret "$s" -o json | python3 -c 'import sys,json,base64; d=json.load(sys.stdin)["data"]; print(", ".join("%s(%d chars)"%(k,len(base64.b64decode(v))) for k,v in sorted(d.items())))'
 done
 ```
 
-**Expect:** six lines, each listing the keys in the Secret table of `docs/build-process.md`
-(Part 2, Phase 2, decision 7), with a length above zero.
+**Expect:** five lines, each listing the keys in the Secret table of `docs/build-process.md`
+(Part 2, Phase 2, decision 7), with a length above zero. A sixth Secret, `keycloak-admin`, held the
+bootstrap administrator's credentials until Part 2, Phase 6 deleted it; on a cluster that still has
+it, add it to the list.
 
 ### Troubleshooting the cluster
 
@@ -467,7 +471,7 @@ empty database shows `Realm 'hospital' imported` instead.
 | `curl` to `localhost:18080` or `19000` returns nothing (HTTP status 000) | The port-forward is not running or is bound to a replaced pod. Stop it and start it again |
 | The Keycloak pod restarts with `Failed to obtain JDBC connection` or an authentication error | PostgreSQL is not Ready, or `KEYCLOAK_DB_PASSWORD` in `.env` was changed after PostgreSQL first started. The role is created once, so the password in the database does not follow `.env` |
 | `verify_phase3.sh` reports `OOMKilled` | Keycloak's memory limit in `k8s/base/keycloak.yaml` is too low for its heap |
-| The administrator sign-in is refused (HTTP 401) | The values in `.env` differ from those in Secret `keycloak-admin`, or the bootstrap administrator was created earlier with other values |
+| The administrator sign-in is refused (HTTP 401) | Before Part 2, Phase 6: the values in `.env` differ from those in Secret `keycloak-admin`, or the bootstrap administrator was created earlier with other values. After Phase 6 the scripts sign in with the `iam-automation` client; see the troubleshooting table of the last section |
 | The admin console in a browser redirects to `iam-admin.hospital.test` | Expected: that is the admin console's own hostname, served by the proxy once Phase 4 is deployed (next section). Before that, use the admin REST API through the port-forward |
 | Edited `hospital-realm.json` but the running realm did not change | Expected: the realm is imported only when it does not exist (test H) |
 | `load_demo_users.py` cannot reach Keycloak | Set `KEYCLOAK_URL=http://localhost:18080` and keep the port-forward open |
@@ -529,7 +533,7 @@ realm, and Keycloak's admin events record both.
 python3 scripts/test_sso.py admin
 ```
 
-**Expect:** six `[ OK ]` lines (the master realm's form posts to the admin name; the bootstrap
+**Expect:** six `[ OK ]` lines (the master realm's form posts to the admin name; an
 administrator reaches the console; the admin REST API answers through the proxy; the public
 name answers 404 for the console, the API and the master realm's sign-in endpoint) and
 `6 passed, 0 failed.`
@@ -567,8 +571,8 @@ curl -s -o /dev/null -w '%{http_code}\n' --cacert cluster-ca.pem https://iam-adm
 ```
 
 **Expect:** `404` three times, then `302` from the admin name. In a browser,
-`https://iam-admin.hospital.test/` shows the administration console's sign-in (use the
-bootstrap administrator from `.env`) and `https://iam.hospital.test/admin/` shows a 404 page.
+`https://iam-admin.hospital.test/` shows the administration console's sign-in (use a named
+administrator, see the last section) and `https://iam.hospital.test/admin/` shows a 404 page.
 
 **G. Single sign-on in a browser.** Open `https://apps.hospital.test/` in a private window and
 choose the EHR. Sign in as `nina.nurse` with the temporary password from `DEMO_USER_PASSWORD`;
@@ -808,3 +812,194 @@ migration version and the server's log line all name the same Keycloak version.
 | `set_keycloak_version.sh` reports `Cannot write` | The file named in the message is read-only. `ls -lO` on the three files shows whether a permission or a flag is the cause; nothing was changed |
 | `kind load docker-image` fails | `build_keycloak_image.sh` then loads a single-platform archive by itself. If that fails too, check that the cluster's node container is running (`docker ps`) |
 | After an upgrade, sign-in fails with HTTP 500 | The image is older than the database's schema. Restore the backup taken before the upgrade (`docs/upgrade.md`, section 7) |
+
+## Checking audit logging and hardening (Part 2, Phase 6)
+
+These checks cover the audit logging, the administrator accounts, the Kubernetes roles and the
+image scan of the README section "Audit logging and hardening". They need the cluster of the
+previous sections with the demo users loaded, the three hostnames in `/etc/hosts`,
+`cluster-ca.pem` in the repository root, `KC_AUTOMATION_CLIENT_SECRET` in `.env`, and Docker running
+(the scan runs in a container). Every terminal needs the shortcut loaded first:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+### Everything at once
+
+```bash
+bash scripts/verify_phase6.sh
+```
+
+**Expect:** `[ OK ]` lines in the sections Manifests and pinned versions, Running workloads, Logs,
+Audit export, Realm and administrators, Kubernetes roles and Image scan, and a last line of
+`0 failure(s)`. A `[WARN]` line is not a failure: after Phase 6 one is expected, `CRITICAL findings
+remain in: postgres (2)`, which names the findings accepted in `docs/image-security.md`. Other
+warnings name a point to look at, such as the last export being more than 130 minutes old, or a
+bootstrap password still in `.env` or in the shell. The script changes nothing in the cluster.
+
+### The automated tests
+
+**A. The five audited actions.**
+
+```bash
+python3 scripts/test_audit.py
+```
+
+**Expect:** a test user is created, signs in, fails once with a wrong password and once with a wrong
+authenticator code, is moved to another group and is disabled, and each of the five is found in the
+Keycloak log as a JSON object (`LOGIN`; `LOGIN_ERROR` with `invalid_user_credentials`; a second
+`LOGIN_ERROR`; a `GROUP_MEMBERSHIP` administrator event; a `USER` administrator event with
+`previous_enabled` true and `updated_enabled` false). Every nginx line has a request id and none has
+a query string, and no stored administrator event holds a password. The last line is `15 passed, 0
+failed.` The test user is removed at the end.
+
+**B. Nothing that must not be logged is in a log.**
+
+```bash
+bash scripts/check_logs_clean.sh
+```
+
+**Expect:** a line per search (tokens, authorization codes, passwords, session cookies and the
+values of the secrets in `.env`) and a last line of `11 passed, 0 failed.` A match is shown with the
+matched text replaced by `[MATCH]` and the exit status is 1.
+
+**C. The live realm and the realm file agree.**
+
+```bash
+python3 scripts/apply_realm_settings.py --check
+python3 scripts/apply_realm_settings.py --file keycloak/realm/hospital-realm.json
+```
+
+**Expect:** every line `[ OK ]` and exit status 0 for both. The first reads the running realm and the
+second the file; a `[FAIL]` line names the setting that differs and the exit status is 1. Running the
+script without `--check` applies the values that differ.
+
+**D. The administrators.**
+
+```bash
+python3 scripts/admin_setup.py status
+```
+
+**Expect:** no `[FAIL]` line and exit status 0: two named administrators each with an enrolled
+authenticator, the break-glass account present, the `iam-automation` client working and the master
+realm's audit settings on, and the line `the bootstrap administrator is gone: no temporary
+administrator exists in the master realm`.
+`python3 scripts/admin_setup.py drill-break-glass` signs in to the console once with the sealed
+credentials and reports success; the sign-in appears in the master realm's events.
+
+**E. The Kubernetes roles.**
+
+```bash
+bash scripts/test_rbac.sh
+```
+
+**Expect:** 49 lines, each ending `(ok)`, and the last line `Every answer matches the expectation.` A
+line ending `(DIFFERS)` names the right that is not as designed and the exit status is 1.
+`bash scripts/test_rbac.sh --markdown` prints the same results as a table.
+
+**F. The export and the answer to "who disabled this user?".** Disable and enable a test account
+in the administration console as a named administrator, then:
+
+```bash
+bash scripts/audit_export_now.sh
+bash scripts/audit_fetch.sh --list
+bash scripts/audit_fetch.sh
+python3 scripts/audit_query.py who-disabled no.group --archive audit-archive
+```
+
+**Expect:** a log from the Job ending with a JSON line such as `{"pods": 7, "files": 5, "lines": 118}`;
+a list of days with file counts and sizes; `Copied the archive to audit-archive/ (N file(s)); every
+SHA-256 matches the value recorded when the file was written.`; and an answer that gives the time
+(UTC and local), the administrator's name, id and realm, the address and the resource, followed by
+`corroborated by N log record(s)` and the sources that hold the change. If no log record matches, it
+says `not corroborated`.
+
+**G. The images.**
+
+```bash
+bash scripts/scan_images.sh
+head -12 reports/trivy/summary.txt
+```
+
+**Expect:** a table of five images with their CRITICAL and HIGH counts, split into findings with a
+fix and findings without. After Phase 6 only PostgreSQL has CRITICAL findings (2).
+
+### One part at a time
+
+**H. The log format.**
+
+```bash
+k -n hospital-iam logs deploy/keycloak --tail=3
+k -n hospital-iam logs deploy/nginx --tail=3
+```
+
+**Expect:** Keycloak lines that are JSON objects; nginx lines ending `rid=` and 32 hexadecimal
+characters, with no `?` in the request path.
+
+**I. The export objects.**
+
+```bash
+k -n hospital-iam get cronjob audit-export
+k -n hospital-iam get pvc audit-archive
+k -n hospital-iam get role audit-exporter -o jsonpath='{range .rules[*]}{.resources}{" "}{.verbs}{"\n"}{end}'
+```
+
+**Expect:** schedule `7 * * * *`, `SUSPEND False`; the claim `Bound` with capacity 2Gi; the Role
+`["pods"] ["get","list"]` and `["pods/log"] ["get"]`, nothing else.
+
+**J. Who mounts an API token.**
+
+```bash
+k -n hospital-iam get pods -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.automountServiceAccountToken}{"\n"}{end}'
+```
+
+**Expect:** `false` for every pod except the `audit-export-` Jobs' pods.
+
+**K. The password blocklist.**
+
+```bash
+k -n hospital-iam exec deploy/keycloak -c keycloak -- ls /opt/keycloak/data/password-blacklists
+```
+
+**Expect:** `hospital-blocklist.txt`. In the administration console, resetting a demo user's password
+to one of the file's entries (the file is lower case; Keycloak compares without regard to case) is
+refused by the password policy even though it has 14 or more characters.
+
+**L. The bootstrap administrator is gone.**
+
+```bash
+k -n hospital-iam get secret keycloak-admin
+```
+
+**Expect:** `Error from server (NotFound)`. `python3 scripts/admin_setup.py status` reports that no
+temporary administrator exists.
+
+**M. Single sign-on still works on the new images.**
+
+```bash
+python3 scripts/test_sso.py grid
+python3 scripts/test_sso.py admin
+curl --http2 -s -o /dev/null -w '%{http_code} HTTP/%{http_version}\n' --cacert cluster-ca.pem https://iam.hospital.test/realms/hospital/.well-known/openid-configuration
+```
+
+**Expect:** `20 passed, 0 failed.`, `6 passed, 0 failed.` and `200 HTTP/2`.
+
+### Troubleshooting audit logging and hardening
+
+| Symptom | Cause and fix |
+|---|---|
+| `audit_export_now.sh` says `CronJob audit-export does not exist` | The manifests were not applied: `k apply -k k8s/base` |
+| `verify_phase6.sh` fails `every nginx line ends with a request id` | nginx still runs the old log format, because a changed ConfigMap does not restart it: `k -n hospital-iam rollout restart deploy/nginx` |
+| `verify_phase6.sh` fails `the Keycloak log is JSON` | The pod was started before `KC_LOG_CONSOLE_OUTPUT=json` was applied. Apply `k8s/base/keycloak.yaml` and wait for the rollout |
+| `verify_phase6.sh` fails `the live realm differs` | Run `python3 scripts/apply_realm_settings.py`, which applies the values that differ, and run the check again |
+| `check_logs_clean.sh` reports a match | Run it again and read which search matched; a count above zero for tokens, codes, passwords or secrets is a real finding: find the line with `k -n hospital-iam logs <pod>` and the matched search term, and fix the component that logs it |
+| `admin_setup.py create` or `retire-bootstrap` says the bootstrap administrator is needed | Both sign in with the bootstrap credentials, so `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD` must be in `.env` and loaded into the shell (`set -a; . ./.env; set +a`). `status`, `drill-break-glass` and every other script use the `iam-automation` client |
+| Scripts fail with HTTP 401 or 400 on the token request | `KC_AUTOMATION_CLIENT_SECRET` in `.env` is empty or differs from the one the client was created with. `admin_setup.py status` shows whether the client works |
+| `audit_query.py who-disabled` prints `not corroborated` | Only one of the database events, the live log and the archive holds the change. Run `bash scripts/audit_export_now.sh` and `bash scripts/audit_fetch.sh`, then add `--archive audit-archive` |
+| `audit_query.py` shows an id and not a username for the actor | The administrator's account no longer exists. Disable accounts and do not delete them |
+| `scan_images.sh` stops at the Docker socket | Docker is not running or the socket is not mounted; start Docker Desktop and run it again |
+| `scan_images.sh` fails to download the database | It needs the network on the first run; the database is then kept in the volume `hospital-iam-trivy-cache` |
+| `pin_image.sh` reports that the tag does not exist | Check the repository name: nginx's unprivileged images are `nginx/nginx-unprivileged` from 1.30.7 and `nginxinc/nginx-unprivileged` before |
+| `sync_image_pins.py --check` reports a difference | `python3 scripts/sync_image_pins.py` writes the pinned references into `k8s/base` and `app/Dockerfile` |
+| `test_rbac.sh` reports `error` in place of yes or no | `kubectl` cannot reach the cluster, or the context `kind-hospital-iam` does not exist |

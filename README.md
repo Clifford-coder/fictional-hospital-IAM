@@ -29,6 +29,11 @@ roles.
 - Nightly encrypted backups of the identity database, a rehearsed restore, and
   rehearsed Keycloak upgrades with a rollback (`docs/backup-restore.md` and
   `docs/upgrade.md`)
+- JSON audit logs (sign-in and administrator events, with a request id from the
+  proxy to the application) exported hourly to an archive kept for six years, named
+  administrator accounts with MFA in place of the bootstrap administrator, Kubernetes
+  roles for viewing and operating the system, and a scan of every image
+  (`docs/audit-logging.md`, `docs/image-security.md`, `docs/role-matrix.md`)
 - Documentation still to come: onboarding and offboarding runbooks, and a
   mapping of design decisions (MFA, audit logging, RBAC) to HIPAA-style
   access-control and audit requirements
@@ -44,15 +49,18 @@ roles.
 | Part 2, Phase 3: PostgreSQL and Keycloak on Kubernetes, hospital realm imported, demo users loaded | Complete |
 | Part 2, Phase 4: sample application and nginx TLS proxy in the cluster, network policies, single sign-on and isolation tests, revocation window measured | Complete |
 | Part 2, Phase 5: encrypted nightly backups, restore drill, Keycloak patch and minor upgrades with rollback (now on 26.8.2) | Complete |
-| Part 2, later phases: hardening, runbooks, requirements mapping | Not started |
+| Part 2, Phase 6: JSON audit logs and hourly export, retention, named administrators with TOTP and the bootstrap administrator retired, Kubernetes viewer and operator roles, password blocklist, image scan and fixes | Complete |
+| Part 2, later phases: runbooks, requirements mapping | Not started |
 
 The Part 1 quick start below builds Part 1 as tagged (`git checkout part1-complete`).
 The current images are run as described under "Running the Phase 1 images", and the
 cluster foundation is built as described under "Building the cluster foundation",
 PostgreSQL and Keycloak are deployed as described under "Deploying PostgreSQL and Keycloak",
 and the sample application, the proxy and the network policies as described under
-"Deploying the application, proxy and network policies", and backup, restore and
-the Keycloak upgrade as described under "Backup, restore and upgrade". Part 2
+"Deploying the application, proxy and network policies", backup, restore and
+the Keycloak upgrade as described under "Backup, restore and upgrade", and the audit logging,
+administrator accounts, Kubernetes roles and image scan as described under "Audit logging and
+hardening". Part 2
 changes are recorded in `docs/build-process.md` under "Part 2: Kubernetes
 deployment".
 
@@ -82,7 +90,7 @@ patient data is ever used or stored here.
 |---|---|
 | Keycloak | 26.7.4 (`quay.io/keycloak/keycloak:26.7.4`) |
 | Docker | 29.7.2 |
-| Sample app dependencies | Pinned in `app/requirements.txt` (Flask 3.1.3, Authlib 1.6.12); Python 3.9 or newer |
+| Sample app dependencies | Pinned in `app/requirements.txt` (Flask 3.1.3; Authlib 1.6.12 at the Part 1 tag and 1.9.1 on branch `part2`); Python 3.9 or newer |
 
 Images are always referenced by exact tag, never `latest`.
 
@@ -97,15 +105,19 @@ runs.
 | Calico (NetworkPolicy enforcement) | v3.33.0 |
 | cert-manager | v1.21.3 |
 | PostgreSQL | 17.12 |
-| nginx (`nginx-unprivileged`, Alpine) | 1.30.6 |
+| nginx (`nginx/nginx-unprivileged`, Alpine) | 1.30.7 (1.30.6 until Phase 6; published as `nginxinc/nginx-unprivileged` up to that release) |
 | Python (application image) | 3.13.18 (slim) |
 | gunicorn (application image) | 23.0.0 on Python below 3.10, 27.0.1 on 3.10 and above |
+| Authlib / urllib3 (application image) | 1.9.1 / 2.8.0 |
+| Trivy (image scanner, run in a container) | 0.69.3, pinned by digest |
 
 Local image tags: `hospital-iam-keycloak:0.6.0` and `hospital-iam-app:0.6.0` for the
-container flow, and `hospital-iam-keycloak:0.8.0` for the cluster (Keycloak 26.8.2 with the
-sample-application clients registered for HTTPS; `0.7.0` and `0.7.1` were the builds on 26.7.4
-and 26.7.5). The cluster runs the application image `hospital-iam-app:0.6.0` unchanged. The
-nightly backup runs the same PostgreSQL image as the server.
+container flow, and `hospital-iam-keycloak:0.8.1` for the cluster (Keycloak 26.8.2 with the
+sample-application clients registered for HTTPS and the JSON log; `0.8.0` has the same content,
+and `0.7.0` and `0.7.1` were the builds on 26.7.4 and 26.7.5). The cluster runs the application
+image `hospital-iam-app:0.6.2` (the access-log format without the query string, the updated
+dependencies, and no `pip`). The nightly backup runs the same PostgreSQL image as the server, and
+the audit export runs the same Python image as the application.
 
 ## Repository layout
 
@@ -120,8 +132,9 @@ hospital-iam/
   app/             app.py, requirements.txt, Dockerfile, .dockerignore
                    (proof-of-concept sample apps)
   k8s/             cluster/kind-config.yaml, base/ (namespace.yaml, pki.yaml,
-                   postgres.yaml, backup.yaml, keycloak.yaml, app.yaml, nginx.yaml,
-                   networkpolicies.yaml, kustomization.yaml),
+                   postgres.yaml, backup.yaml, audit.yaml, rbac.yaml, keycloak.yaml,
+                   app.yaml, nginx.yaml, networkpolicies.yaml, kustomization.yaml;
+                   audit/export_logs.py, blocklist/hospital-blocklist.txt),
                    overlays/local/ (empty until later phases)
   nginx/           reserved; the proxy configuration is in the ConfigMaps of
                    k8s/base/nginx.yaml
@@ -132,10 +145,18 @@ hospital-iam/
                    verify_phase4.sh, backup_keygen.sh, backup_lib.sh,
                    backup_now.sh, backup_fetch.sh, backup_decrypt.sh,
                    restore_db.sh, test_restore.py, set_keycloak_version.sh,
-                   build_keycloak_image.sh, verify_phase5.sh
+                   build_keycloak_image.sh, verify_phase5.sh, kc_auth.py,
+                   admin_setup.py, apply_realm_settings.py, build_blocklist.py,
+                   audit_export_now.sh, audit_fetch.sh, audit_query.py,
+                   test_audit.py, check_logs_clean.sh, test_rbac.sh,
+                   pin_image.sh, sync_image_pins.py, scan_images.sh,
+                   trivy_where.py, build_app_image.sh, verify_phase6.sh
   backups/         git-ignored: encrypted backup copies and the drill's state file
+  audit-archive/   git-ignored: copies of the exported logs
+  reports/trivy/   the image scan summaries (the per-image JSON reports are git-ignored)
   docs/            build-process.md, role-matrix.md, testing-guide.md,
-                   backup-restore.md, upgrade.md,
+                   backup-restore.md, upgrade.md, audit-logging.md,
+                   image-security.md,
                    runbooks/ (empty until later phases)
   .env.example     variable names only, no values; real .env is git-ignored
   README.md
@@ -339,7 +360,7 @@ cluster-ca.pem` and repeat step 4.
 
 Prerequisites: the cluster foundation from the previous section (verified with
 `scripts/verify_phase2.sh`), and the image tag in `versions.env` as `KEYCLOAK_LOCAL_IMAGE`
-(`hospital-iam-keycloak:0.7.0` when this phase was built, `0.8.0` after Phase 5). Run every command from the repository root, with
+(`hospital-iam-keycloak:0.7.0` when this phase was built, `0.8.0` after Phase 5, `0.8.1` after Phase 6). Run every command from the repository root, with
 `. scripts/k8s_env.sh` loaded in each terminal. The Phase 1 containers (`pg`, `keycloak`,
 `app`) are best stopped first, because they use memory that the cluster's Keycloak needs.
 
@@ -557,6 +578,116 @@ checklist, the procedure, the rollback and the review of the release notes.
 `docs/build-process.md` (Part 2, Phase 5) gives the reasoning and the measured results of the
 rehearsals, and `docs/testing-guide.md` lists what each script covers.
 
+## Audit logging and hardening (Phase 6, branch `part2`)
+
+Prerequisites: the cluster of the previous sections, running and verified with
+`scripts/verify_phase5.sh`, the demo users loaded, and Docker running (the image scan runs in a
+container). Run every command from the repository root, with `. scripts/k8s_env.sh` loaded in
+each terminal. `.env` needs one more variable, `KC_AUTOMATION_CLIENT_SECRET`: at least 32
+characters of letters and digits (for example `openssl rand -hex 24`).
+
+**1. Deploy the logging, the export and the roles.** The Keycloak log becomes JSON, the proxy log
+gains a request id, a CronJob exports every pod's log once an hour, and the Kubernetes roles and
+the password blocklist are created. The proxy reads its configuration only at start, so it is
+restarted.
+
+```bash
+bash scripts/build_keycloak_image.sh
+k apply -k k8s/base
+k -n hospital-iam rollout status deploy/keycloak --timeout=600s
+k -n hospital-iam rollout restart deploy/nginx
+bash scripts/audit_export_now.sh
+```
+
+**2. Replace the bootstrap administrator.** `create` makes two named administrators
+(`ivy.it.admin` and `sam.it.admin`, each with a temporary password and a required authenticator
+enrollment), a sealed break-glass account and the `iam-automation` client, and writes the
+passwords to `~/.hospital-iam-admin/` (mode 700, files mode 600; nothing is printed). Each named
+administrator signs in once at `https://iam-admin.hospital.test` to set a new password and enroll an
+authenticator before `retire-bootstrap` will delete the bootstrap account.
+
+```bash
+set -a; . ./.env; set +a
+python3 scripts/admin_setup.py create
+python3 scripts/admin_setup.py status
+python3 scripts/admin_setup.py drill-break-glass
+python3 scripts/admin_setup.py retire-bootstrap
+```
+
+When the bootstrap account is gone, delete `KC_BOOTSTRAP_ADMIN_USERNAME` and
+`KC_BOOTSTRAP_ADMIN_PASSWORD` from `.env` and the Secret `keycloak-admin` from the cluster
+(`k -n hospital-iam delete secret keycloak-admin`); the Keycloak Deployment refers to that Secret
+as optional.
+
+**3. Apply the audit and hardening settings to the live realm.** Event retention (90 days of
+sign-in events, 365 days of administrator events), the password blocklist, and the removal of
+`offline_access`. The realm file is imported only into an empty database, so a script applies the
+same values to an existing installation.
+
+```bash
+python3 scripts/apply_realm_settings.py
+python3 scripts/apply_realm_settings.py --check
+python3 scripts/apply_realm_settings.py --file keycloak/realm/hospital-realm.json
+```
+
+**4. Check that the five audited actions are logged and that nothing secret is.**
+
+```bash
+python3 scripts/test_audit.py
+bash scripts/check_logs_clean.sh
+```
+
+**5. Ask who disabled a user.** Disable and enable a test account in the administration console as
+a named administrator, export, copy the archive, and ask:
+
+```bash
+bash scripts/audit_export_now.sh
+bash scripts/audit_fetch.sh --list
+bash scripts/audit_fetch.sh
+python3 scripts/audit_query.py who-disabled no.group --archive audit-archive
+```
+
+**6. Prove the Kubernetes roles.**
+
+```bash
+bash scripts/test_rbac.sh
+```
+
+**7. Scan the images.** The scanner is pinned by digest first. A fixable finding in something this
+repository controls is fixed (the nginx version, the application's dependencies); the rest are
+recorded in `docs/image-security.md`.
+
+```bash
+bash scripts/pin_image.sh TRIVY_IMAGE aquasec/trivy:0.69.3
+bash scripts/scan_images.sh
+bash scripts/pin_image.sh NGINX_IMAGE nginx/nginx-unprivileged:1.30.7-alpine
+python3 scripts/sync_image_pins.py
+bash scripts/build_app_image.sh
+k apply -k k8s/base
+k -n hospital-iam rollout status deploy/sample-app --timeout=300s
+k -n hospital-iam rollout status deploy/nginx --timeout=300s
+bash scripts/scan_images.sh
+```
+
+**8. Check the whole phase and that sign-in still works.**
+
+```bash
+python3 scripts/test_sso.py grid
+python3 scripts/test_sso.py admin
+bash scripts/verify_phase6.sh
+```
+
+Run `bash scripts/audit_export_now.sh` before anything that replaces a pod (an upgrade, a restore,
+a restart): a pod's log is lost with the pod, and the hourly export cannot have copied what was
+written since its last run.
+
+`docs/audit-logging.md` covers what is recorded, the retention periods and their reasoning, how the
+logs are collected, and how to answer an audit question. `docs/image-security.md` covers the scan
+results, the findings that were fixed and the reasons for those that remain, and the rebuild
+policy. `docs/role-matrix.md` also holds the matrix for the Kubernetes roles and the
+administrator accounts. `docs/build-process.md` (Part 2, Phase 6) gives the reasoning and the
+measured results, and `docs/testing-guide.md` lists what each script covers.
+
 ## Part 2 workstation checks
 
 Two scripts check the workstation and the realm. Both are run from the repository root.
@@ -584,9 +715,10 @@ If the sign-in is refused, the script prints Keycloak's reason.
 The cluster has its own checks, `bash scripts/verify_phase2.sh` for the foundation,
 `bash scripts/verify_phase3.sh` for PostgreSQL and Keycloak, `bash scripts/verify_phase4.sh`
 for the application, the proxy and the network policies, and `bash scripts/verify_phase5.sh`
-for the backups and the Keycloak version, described under "Building the cluster foundation",
-"Deploying PostgreSQL and Keycloak", "Deploying the application, proxy and network policies"
-and "Backup, restore and upgrade".
+for the backups and the Keycloak version, and `bash scripts/verify_phase6.sh` for the audit logging,
+the administrator accounts, the Kubernetes roles and the image scan, described under "Building the
+cluster foundation", "Deploying PostgreSQL and Keycloak", "Deploying the application, proxy and
+network policies", "Backup, restore and upgrade" and "Audit logging and hardening".
 
 ## Testing
 
@@ -594,7 +726,8 @@ and "Backup, restore and upgrade".
 run in "Running the Phase 1 images": the accounts to use, what to look at in the admin
 console, and ten short tests with expected results. It ends with sections on checking the
 cluster foundation, the PostgreSQL and Keycloak deployment, the application, proxy and
-network policies, and the backups, the restore drill and the Keycloak upgrade.
+network policies, the backups, the restore drill and the Keycloak upgrade, and the audit
+logging and hardening.
 
 ## Hospital realm
 
@@ -622,14 +755,14 @@ applications enforce it, is in `docs/role-matrix.md`.
 
 | Control | Setting |
 |---|---|
-| Password policy | Minimum 14 characters; not username or email; last 5 passwords remembered |
+| Password policy | Minimum 14 characters; not username or email; last 5 passwords remembered; a generated blocklist of 2242 predictable passwords of 14 or more characters |
 | Multi-factor authentication | TOTP required for every hospital user; users without a device must enroll at login |
 | Brute-force protection | Temporary lockout after 5 failed logins |
 | Sessions | 15-minute idle timeout, 12-hour maximum; 5-minute access tokens |
 | Single sign-on | OpenID Connect authorization code flow with PKCE; one confidential client per application |
 | Authorization | Roles granted through groups only; enforced server-side by each application |
 | Client secrets | Supplied from the environment at startup; never stored in the repository |
-| Audit logging | User and admin events saved and written to the server log, including successful sign-ins |
+| Audit logging | User and administrator events in both realms, saved (90 and 365 days) and written to the server log as JSON, including successful sign-ins; every pod's log exported hourly to an archive kept six years, with a SHA-256 per file (`docs/audit-logging.md`) |
 | Demo users | Not in the realm file or any image; created at load time with a temporary password taken from the environment |
 | Network policy | Calico enforces NetworkPolicy; a deny policy is proven to block traffic by `scripts/test_netpol.sh` |
 | Pod Security | Namespace `hospital-iam` enforces `baseline` and warns and audits at `restricted`, pinned to Kubernetes 1.36 |
@@ -643,7 +776,11 @@ applications enforce it, is in `docs/role-matrix.md`.
 | Entry point | nginx is the only exposed workload (NodePort, published on the workstation's loopback ports 443 and 80); every other Service is a ClusterIP |
 | Network isolation | Default-deny ingress plus one allow policy per path (nginx to the application and Keycloak, the application to Keycloak, Keycloak to PostgreSQL); proven by `scripts/test_isolation.sh`, which also shows that a pod with no rule reaches nothing but nginx |
 | Administration | The admin console, the admin API and the master realm exist only on `iam-admin.hospital.test`, restricted to an address allow-list; the public name answers 404 for them |
-| Request log | The proxy log records the path but never the query string, so authorization codes and ID tokens are not logged |
+| Administrator accounts | Two named administrators with mandatory TOTP and one sealed break-glass account; the scripts use a service-account client limited to the hospital realm; the bootstrap administrator and its Secret are deleted |
+| Request log | The proxy and application logs record the path but never the query string, so authorization codes and ID tokens are not logged, and carry a request id that follows one request from the proxy to the application; `scripts/check_logs_clean.sh` searches every pod's log for tokens, codes, passwords, cookies and secret values |
+| Offline tokens | `offline_access` is removed from the three applications and from the realm's default scopes, so no token outlives the session limits |
+| Kubernetes roles | A read-only `iam-viewer` and a `iam-operator` that may also restart workloads and run Jobs, neither able to read Secrets or open a shell in a pod; proven by 49 `kubectl auth can-i` checks (`docs/role-matrix.md`) |
+| Image scanning | Trivy 0.69.3 (pinned by digest) scans all five images; fixable findings in what the repository controls were fixed and the rest are recorded with reasons (`docs/image-security.md`) |
 | Revocation | Disabling an account stops new sign-ins at once; an application session already open lasts up to the 5-minute token lifespan (measured at 302 seconds) unless the application is restarted (measured at 4 seconds) |
 
 Details and reasoning are in `docs/build-process.md`.
@@ -656,14 +793,19 @@ Keep every password in `.env` to letters and digits, and make it long (20
 characters or more). The shell command `. ./.env` and `docker --env-file` read
 special characters differently, so a password containing `$`, `!`, `#`, `&`,
 quotes, or similar can work in one place and be rejected in the other.
-`.env.example` also lists three Part 2 variables: `DEMO_USER_PASSWORD` (the temporary
+`.env.example` also lists four Part 2 variables: `DEMO_USER_PASSWORD` (the temporary
 password the loader gives every demo user, at least 14 characters), `KEYCLOAK_DB_PASSWORD`
-(the database password used by PostgreSQL and Keycloak), and `POSTGRES_PASSWORD`
-(the PostgreSQL superuser password).
+(the database password used by PostgreSQL and Keycloak), `POSTGRES_PASSWORD`
+(the PostgreSQL superuser password), and `KC_AUTOMATION_CLIENT_SECRET` (the secret of the
+`iam-automation` client that the scripts sign in with, at least 32 characters; it stays in `.env`
+and is not copied into the cluster). The two `KC_BOOTSTRAP_ADMIN_` variables are needed only for the
+first start of a new installation and for `scripts/admin_setup.py create` and `retire-bootstrap`;
+they can be removed from `.env` once the bootstrap administrator is retired.
 
-In the cluster, `scripts/create_secrets.sh` turns the nine `.env` variables into six
-Secrets in the `hospital-iam` namespace, one per consumer: `keycloak-admin`,
-`keycloak-db`, `postgres-superuser`, `client-secrets`, `app-session` and `demo-users`.
+In the cluster, `scripts/create_secrets.sh` turns the `.env` variables into Secrets in the
+`hospital-iam` namespace, one per consumer: `keycloak-db`, `postgres-superuser`, `client-secrets`,
+`app-session` and `demo-users`, and `keycloak-admin` only while the two bootstrap variables are in
+`.env` (Phase 6 deletes it).
 It refuses to create anything if a value is empty or contains a character other than
 letters, digits, `.`, `_` or `-`, and it never prints a value. Kubernetes Secrets are
 base64-encoded, not encrypted; see the limitations in `docs/build-process.md`.
@@ -672,3 +814,7 @@ The database backups are encrypted to a key pair made by `scripts/backup_keygen.
 key stays in `~/.hospital-iam-backup/` (override with `BACKUP_KEY_DIR`), outside the repository
 and outside the cluster; only the public key is in the cluster, as the Secret
 `backup-gpg-public`. The backup copies in `backups/` are encrypted and git-ignored.
+
+The administrators' temporary passwords and the break-glass credentials written by
+`scripts/admin_setup.py` are in `~/.hospital-iam-admin/` (`ADMIN_SECRETS_DIR` overrides it), outside
+the repository, in a directory of mode 700 with files of mode 600.

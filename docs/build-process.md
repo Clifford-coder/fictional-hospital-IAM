@@ -2677,3 +2677,525 @@ hardening and the requirements mapping are not done.
 - *The upgrade rollback test that showed sign-in failures was run outside the cluster.* The
   cluster rehearsal restored the backup, as the procedure says, and did not first run the old
   image against the migrated database.
+
+## Part 2, Phase 6: Audit logging and hardening
+
+### Goal
+
+Make every sign-in, every failed sign-in and every administrative change on the identity
+system recorded in a form that can be searched, kept for a stated period, and read back to
+answer a question such as "who disabled this account, and when?". Replace the shared
+bootstrap administrator with accounts that belong to a person, restrict who may change the
+cluster, and scan the images the cluster runs. The decisions about what to keep and for how
+long are written in `docs/audit-logging.md`; the scan results and the reasons for the findings
+that were accepted are in `docs/image-security.md`. This section records how each was arrived
+at and what the runs on the cluster showed.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-14 to 2026-12-15 |
+| Cluster | As built in Part 2, Phases 2 to 5 (Kubernetes v1.36.4, Calico v3.33.0) |
+| Keycloak | 26.8.2, image `hospital-iam-keycloak:0.8.1` (the content of `0.8.0`; the tag was raised so that the running image can be told from the earlier one) |
+| PostgreSQL | 17.12 |
+| nginx | `nginx/nginx-unprivileged:1.30.7-alpine`, pinned by digest (was 1.30.6) |
+| Sample application | `hospital-iam-app:0.6.2` (Authlib 1.9.1, urllib3 2.8.0, gunicorn 27.0.1, no `pip` in the image) |
+| Python for the log exporter | `python:3.13.18-slim`, pinned by digest, the same reference as the application image |
+| Image scanner | Trivy 0.69.3, pinned by digest in `versions.env` (`TRIVY_IMAGE`) and run in a container |
+| Retention chosen | Sign-in events 90 days, administrator events 365 days, exported log archive 2190 days (six years) |
+| New objects in the cluster | ServiceAccount, Role and RoleBinding `audit-exporter`; PVC `audit-archive` (2 Gi); ConfigMap `audit-exporter-script`; CronJob `audit-export`; ConfigMap `keycloak-password-blocklist`; Roles `iam-viewer` and `iam-operator` with RoleBindings to the groups `iam-viewers` and `iam-operators` |
+| Objects removed | Secret `keycloak-admin` (the bootstrap administrator's credentials) |
+
+### Decisions
+
+**1. Keycloak writes its log as JSON, and the events are in the same log.**
+`KC_LOG_CONSOLE_OUTPUT=json` is set on the Keycloak container. It is a runtime option, so the
+image was not rebuilt for it (the new tag `0.8.1` was made only to tell the running image from
+the earlier one). Sign-in events and administrator events reach the log through the realm's
+`jboss-logging` events listener; the image's start command already sets that listener's
+success level to `info`, so successful sign-ins are logged as well as failures. Each event is
+the `message` of one JSON object and carries `type`, `realmName`, `clientId`, `userId`,
+`ipAddress` and `auth_method` for a sign-in, and `operationType`, `resourceType`,
+`resourcePath`, `userId` (the administrator who acted) and `ipAddress` for an administrator
+event. A change to a user's `enabled` flag also carries `previous_enabled` and
+`updated_enabled`. The Keycloak events are also kept in the database (Decision 3), which is
+what the console and `scripts/audit_query.py` read.
+
+**2. One request can be followed from the proxy to the application.**
+The nginx log format gains a last field, `rid=$request_id`, appended at the end so that the
+fields before it keep their positions, and nginx passes the same value to both backends as
+`X-Request-Id`. The application's gunicorn log format prints that header as `rid=`. The
+gunicorn default format logs the whole request line, query string included, and the sign-in
+callback's query string carries the one-time authorization code and the `state` value (the
+Flask development server was seen printing `code=` in a test outside the cluster). The format
+was set in `app/Dockerfile` to log the method and the path only (`%(U)s`), before the first
+check on the cluster, so the cluster never had a log line with the code. The nginx format
+already logged the path without the query string (Part 2, Phase 4).
+
+**3. Retention: 90 days of sign-in events, 365 days of administrator events, six years in the
+archive.**
+Keycloak removes events older than `eventsExpiration` (now 7776000 seconds, 90 days; it was
+30) and `adminEventsExpiration` (now 31536000, 365 days). The database copy answers recent
+questions in the console; the archive (Decision 4) is the long-term record, so the database
+keeps a shorter period than the archive. Administrator events are kept longer because there
+are few of them and each is a privileged action. The archive keeps 2190 days. HIPAA does not
+set a period for audit logs: 45 CFR 164.316(b)(2) requires six years for the documentation of
+policies and procedures and of required actions, and the 2190 days follow that rule by analogy.
+The reasoning and the storage arithmetic are in `docs/audit-logging.md`. The administrator
+event representation (the changed object, stored by Keycloak with secrets masked) stays on,
+because "what did the change do" needs it; `scripts/test_audit.py` checks that no stored
+representation holds a password or credential.
+
+**4. The logs are collected by a scheduled export, not by a log stack.**
+A pod's log is lost when the pod is deleted, so something has to copy it. Two designs were compared.
+
+- *Loki with Grafana Alloy.* Searchable at once and the usual production answer, but it adds
+  two long-running workloads with their own images, storage, network policies and upgrades to
+  a cluster whose purpose is the identity system.
+- *A CronJob that exports the logs (chosen).* One small pod, run hourly (`7 * * * *`, UTC),
+  that reads each pod's log through the Kubernetes API since the previous export and writes it
+  to a volume of its own. The cost is that the archive is behind by up to an hour, and a log
+  written after the last export is lost if the pod is replaced first; the procedures therefore
+  run `scripts/audit_export_now.sh` before anything that replaces a pod.
+
+`k8s/base/audit/export_logs.py` is the exporter (standard library only, 219 lines). For each pod
+and container it asks the API for the log since the time recorded in `/archive/state.json`
+and writes `/archive/<YYYY-MM-DD>/<pod>.<container>.<YYYYMMDDTHHMMSSZ>.jsonl.gz` with a
+`.sha256` file beside it, then removes day folders older than `RETAIN_DAYS` (2190). The Job
+meets the `restricted` Pod Security level: it runs as user 10001 with a read-only root
+filesystem, all capabilities dropped, and the pinned Python image. It is the only pod in the
+namespace that mounts an API token; its ServiceAccount's Role allows `get` and `list` on pods
+and `get` on `pods/log`, nothing else, and `verify_phase6.sh` fails if that changes or if any
+other pod mounts a token. The archive volume `audit-archive` (2 Gi) is separate from the
+database volume and from the backup volume. `scripts/audit_fetch.sh` lists the archive or
+copies it to the workstation and checks every file against its recorded SHA-256.
+
+**5. Administrators are people, not one shared credential.**
+Keycloak creates one administrator from `KC_BOOTSTRAP_ADMIN_USERNAME` and
+`KC_BOOTSTRAP_ADMIN_PASSWORD` the first time it starts. That account is not tied to a person,
+has no authenticator, and its password sits in `.env`. `scripts/admin_setup.py` replaces it:
+
+- *Named administrators.* `ivy.it.admin` and `sam.it.admin`, each with a temporary password and
+  a required TOTP enrollment at the first sign-in. The temporary passwords are written to
+  `~/.hospital-iam-admin/initial-passwords.txt` (directory mode 700, file mode 600) and never
+  printed.
+- *A break-glass account.* One sealed account whose password and authenticator secret are
+  written to `~/.hospital-iam-admin/break-glass.txt` (mode 600), for the day the named accounts
+  cannot be used. `drill-break-glass` signs in to the console once with it, so the sealed
+  credentials are known to work; the sign-in is recorded in the master realm's events.
+- *`iam-automation`.* A service-account client for the repository's scripts. Its roles cover
+  the hospital realm and read-only access to the master realm, not the whole server, so a
+  leaked automation secret is a smaller loss than a leaked administrator password. Its secret,
+  `KC_AUTOMATION_CLIENT_SECRET`, is in `.env` on the workstation and is not in the cluster.
+  `scripts/kc_auth.py` is the one place that chooses the credential: the client secret when it
+  is set, the bootstrap account otherwise.
+- *Master realm audit settings.* Events and administrator events on, `jboss-logging` as the
+  listener, expiry 90 and 365 days, the password policy `length(14) and notUsername and
+  passwordHistory(5) and passwordBlacklist(hospital-blocklist.txt)`, brute-force protection,
+  SSO idle 900 s and maximum 28800 s, and `CONFIGURE_TOTP` as a default required action for
+  every new master account. Events and administrator events in the master realm were off by
+  default, so before this phase no sign-in to the administration console was recorded at all.
+- *`retire-bootstrap`.* It checks that the automation client works, that at least two named
+  administrators have enrolled an authenticator and that the break-glass account exists, and
+  only then deletes the bootstrap user. Afterwards its credentials are refused (HTTP 400),
+  Secret `keycloak-admin` is deleted, and the Keycloak Deployment refers to that Secret as
+  optional, so a new installation can still use the bootstrap variables for its first start
+  and a retired one starts without the Secret. `scripts/create_secrets.sh` creates
+  `keycloak-admin` only when the bootstrap variables are present in `.env`.
+
+Actor ids in administrator events resolve to a username only while the account exists, which
+is why a named administrator who leaves is disabled and not deleted.
+
+**6. A setting that is only in the realm file does not reach an existing installation, so a
+script applies it.**
+The realm file is imported only into an empty database. `scripts/apply_realm_settings.py`
+states the Phase 6 values once, applies those that differ on the live realm, and reads
+everything back. `--check` changes nothing and exits 1 if anything differs; `--file` checks
+that the realm file holds the same values, which `verify_phase6.sh` runs, so a new installation
+and an upgraded one end in the same state. The same values were written into
+`keycloak/realm/hospital-realm.json`.
+
+**7. A password blocklist, generated rather than downloaded.**
+With a 14-character minimum, the common-password lists add almost nothing: one entry of 14 or
+more characters in the SecLists 10 000 most common passwords, 497 in the NCSC 100 000 list, and
+several of those are vulgar. `scripts/build_blocklist.py` instead generates 2242 lower-case
+entries of 14 or more characters (common words with common endings, a word typed twice,
+keyboard walks, number runs, and the hospital's and products' names), so every line can be
+reviewed and no third-party data enters the repository. The file is a ConfigMap
+(`keycloak-password-blocklist`, generated by kustomize, its name carrying a hash of the
+content) mounted at `/opt/keycloak/data/password-blacklists`, and the policy is
+`passwordBlacklist(hospital-blocklist.txt)`. Changing the file changes the ConfigMap's name and
+so restarts Keycloak.
+
+**8. No application can ask for a token that outlives the session limits.**
+`offline_access` was removed from the optional scopes of `ehr-demo`, `wiki-demo` and
+`dashboard-demo` and from the realm's default optional scopes, and the check requires that no
+offline session exists. An offline token survives the 15-minute idle and 12-hour maximum
+session limits and would defeat the revocation figures of Phase 4.
+
+**9. Two Kubernetes roles, bound to groups, proven by impersonation.**
+`k8s/base/rbac.yaml` defines `iam-viewer` (read pods, their logs, events, services, endpoints,
+ConfigMaps, claims, ServiceAccounts, Deployments, StatefulSets, ReplicaSets, Jobs, CronJobs,
+NetworkPolicies and cert-manager certificates and issuers) and `iam-operator` (everything the
+viewer can, plus `patch` on Deployments and StatefulSets, which is what a restart is, and
+`create` and `delete` on Jobs, which is how a CronJob is run on demand). Neither covers Secrets,
+`pods/exec` or `pods/portforward`. They are bound to the groups `iam-viewers` and
+`iam-operators`; cluster-admin is not granted to anyone by these files and is kept for
+break-glass use. `scripts/test_rbac.sh` asks `kubectl auth can-i --as ... --as-group ...` 49
+questions, among them that a viewer cannot read Secrets and cannot act in `kube-system`, that
+an operator can restart Keycloak but cannot delete a pod, and that the audit exporter's and the
+backup Job's ServiceAccounts have no more than they need. The results are tabled in
+`docs/role-matrix.md`. This proves the content of the Roles. A kind cluster has no
+Keycloak-to-Kubernetes authentication, so who may be in the groups was not tested.
+
+**10. Images are scanned with a pinned scanner, and each finding gets an action or a reason.**
+`scripts/scan_images.sh` runs Trivy in a container over the five images the cluster uses
+(Keycloak, the application, nginx, PostgreSQL and the Python base) and writes
+`reports/trivy/summary.txt`, which splits the HIGH and CRITICAL findings into those with a fixed
+version available and those without. The scanner itself is pinned by digest: in March 2026,
+Trivy releases 0.69.4 to 0.69.6 were published with malicious code (GitHub security
+advisory GHSA-69fq-xp46-6x23), and 0.69.3 is the release before them. The scan reports and does not
+fail on findings; what to do about each is decided in `docs/image-security.md`. A fixable
+finding in a package the repository controls was fixed (Decision 11); the rest have an
+accepted reason or wait for the upstream image.
+
+**11. Image pins are kept in one place and copied by a script.**
+`scripts/pin_image.sh VARIABLE repo:tag` pulls an image and writes its digest into
+`versions.env`, and `scripts/sync_image_pins.py` copies the nginx, PostgreSQL and Python
+references into `k8s/base/*.yaml` and `app/Dockerfile` (`--check` reports a difference without
+changing anything). It accepts both repository names for nginx, because the project publishes
+its unprivileged images as `nginx/nginx-unprivileged` from 1.30.7 and as
+`nginxinc/nginx-unprivileged` before that. `scripts/build_app_image.sh` builds the application
+image from the pins and loads it into the node.
+
+**12. The logs are searched for what must never be in them.**
+`scripts/check_logs_clean.sh` reads the whole log of every container (and the previous
+container's log after a restart) and looks for bearer tokens, authorization codes, passwords,
+session cookies and the actual values of the secrets in `.env`. It reports counts and never
+prints a match. Keycloak's own event fields that name a token without containing one
+(`access_token_expiration_time`, `age_of_refresh_token`, the `refresh_token` grant name, and
+the `type` value `REFRESH_TOKEN`) and nginx's paths for static theme files are set aside only
+when they have the benign shape; every negative test case still fails.
+
+### Process
+
+All commands run from the repository root, with `. scripts/k8s_env.sh` sourced in each
+terminal. The commands are in the order of the phase.
+
+1. Build the Keycloak image `0.8.1` and deploy the new manifests, restart the proxy so that it
+   reads its new log format, and export the logs:
+
+   ```bash
+   bash scripts/build_keycloak_image.sh
+   k apply -k k8s/base
+   k -n hospital-iam rollout status deploy/keycloak --timeout=600s
+   k -n hospital-iam rollout restart deploy/nginx
+   bash scripts/audit_export_now.sh
+   ```
+
+2. Replace the bootstrap administrator. `KC_AUTOMATION_CLIENT_SECRET` (`openssl rand -hex 24`,
+   at least 32 characters of letters and digits) is added to `.env` first. The four commands each read
+   the state back:
+
+   ```bash
+   python3 scripts/admin_setup.py create
+   python3 scripts/admin_setup.py status
+   python3 scripts/admin_setup.py drill-break-glass
+   python3 scripts/admin_setup.py retire-bootstrap
+   ```
+
+3. Bring the live realm to the Phase 6 values and check the realm file against them:
+
+   ```bash
+   python3 scripts/apply_realm_settings.py
+   python3 scripts/apply_realm_settings.py --check
+   python3 scripts/apply_realm_settings.py --file keycloak/realm/hospital-realm.json
+   ```
+
+4. Do the five audited actions of Part 1 and look for each in the logs; search every log for
+   what must not be there:
+
+   ```bash
+   python3 scripts/test_audit.py
+   bash scripts/check_logs_clean.sh
+   ```
+
+5. Answer "who disabled this user, and when?" from the database and from the archive: export,
+   disable and re-enable a test account in the console, export again, copy the archive and ask:
+
+   ```bash
+   bash scripts/audit_export_now.sh
+   bash scripts/audit_fetch.sh --list
+   bash scripts/audit_fetch.sh
+   python3 scripts/audit_query.py who-disabled no.group --archive audit-archive
+   ```
+
+6. Prove the Kubernetes roles:
+
+   ```bash
+   bash scripts/test_rbac.sh
+   ```
+
+7. Pin the scanner, scan the images, read where the findings are, and act on the ones that can be
+   fixed:
+
+   ```bash
+   bash scripts/pin_image.sh TRIVY_IMAGE aquasec/trivy:0.69.3
+   bash scripts/scan_images.sh
+   python3 scripts/trivy_where.py app authlib msgpack urllib3 setuptools
+   python3 scripts/trivy_where.py postgres stdlib libxml2
+   bash scripts/pin_image.sh NGINX_IMAGE nginx/nginx-unprivileged:1.30.7-alpine
+   python3 scripts/sync_image_pins.py
+   bash scripts/build_app_image.sh
+   k apply -k k8s/base
+   k -n hospital-iam rollout status deploy/sample-app --timeout=300s
+   k -n hospital-iam rollout status deploy/nginx --timeout=300s
+   bash scripts/scan_images.sh
+   ```
+
+8. Repeat the single-sign-on tests on the new images, search the logs again and run the
+   phase's checks:
+
+   ```bash
+   python3 scripts/test_sso.py grid
+   python3 scripts/test_sso.py admin
+   curl --http2 -s -o /dev/null -w '%{http_code} HTTP/%{http_version}\n' --cacert cluster-ca.pem https://iam.hospital.test/realms/hospital/.well-known/openid-configuration
+   bash scripts/check_logs_clean.sh
+   bash scripts/verify_phase6.sh
+   ```
+
+### Issues encountered
+
+**The first export ran before the CronJob existed.** The sequence started the export before
+the manifests that define the CronJob had been applied, and `audit_export_now.sh` stopped with
+`CronJob audit-export does not exist`. The commands were reordered as in step 1 above. The
+first Keycloak pod's log, written before the JSON format took effect, was not exported; it
+held no events that the later checks needed. The ordering rule it taught, to export before any
+restart, is now in the scripts and in `docs/audit-logging.md`.
+
+**A changed nginx ConfigMap did not restart nginx.** The new log format was applied and the
+Deployment reported `unchanged`, so the running pods kept the old format and the check for
+`rid=` found nothing. nginx reads its configuration at start, and this ConfigMap's name does
+not change with its content. `kubectl rollout restart deployment/nginx` fixed it; step 1 has
+the command. (The blocklist and the exporter script are generated ConfigMaps whose names do
+change, so they restart their workloads by themselves.)
+
+**The log checker reported false positives, in three rounds.** The first run of
+`check_logs_clean.sh` after the nginx restart failed the password search on a request for a
+static theme file whose path contained the word `password`. The next run failed on Keycloak's
+event labels `type="REFRESH_TOKEN"` and `grant_type="refresh_token"` and on the numeric
+`access_token_expiration_time`; the next on `age_of_refresh_token`. Each time the field names and
+values were listed from the real log (all values were numbers, UUIDs or `default`, and none began
+`eyJ`, the start of every signed token), the checker was changed to set aside only that shape, and
+the negative test cases were run again. The last run of the checker found 11 searches and 0
+matches. A sed delimiter error in one of the changes (a `/` inside the pattern) was found by the
+same test cases.
+
+**Two mistakes in `verify_phase6.sh`.** It matched the text `bootstrap administrator .* is gone`
+and the real text is `bootstrap administrator is gone`; and it read the `.env` password from the
+shell's environment, which keeps a variable from an earlier load of `.env` after the line is
+removed. It now reads the file and warns separately about a stale shell variable. A count that
+searched for ` ok)` returned 0 instead of 49 (the text is `(ok)`), and the awk expression that
+names images with CRITICAL findings printed package versions until it was limited to the summary
+table. Each fix was tested against the real summary file.
+
+**The nginx tag that was expected did not exist.** `nginxinc/nginx-unprivileged:1.30.7-alpine`
+is not published; the 1.30.7 images are under `nginx/nginx-unprivileged`. `pin_image.sh` failed at
+the pull, and listing the tags of both repositories showed it. `sync_image_pins.py` was changed to
+accept both names, and the new repository is in `versions.env`.
+
+**`trivy_where.py` did not show a path for three packages.** It was expected to point at
+`pip/_vendor`; for msgpack, urllib3 and setuptools the report names the target `Python` and no
+file. The rescan after removing `pip` from the image was the proof (Observations).
+
+### Observations
+
+- *The five actions of Part 1 are all in the log.* `test_audit.py` reported 15 passed, 0
+  failed. The Keycloak log had 46 JSON lines, 0 lines that were not JSON (the start-up notices of
+  the JVM are filtered). The events found were: a `LOGIN` for client `ehr-demo` with
+  `auth_method=openid-connect`; a `LOGIN_ERROR` with `error=invalid_user_credentials` for the wrong
+  password; a second `LOGIN_ERROR` for the wrong authenticator code, which carries `userId` and no
+  username, so it is matched by id; an administrator `GROUP_MEMBERSHIP` `CREATE`; and an
+  administrator `USER` `UPDATE` with `previous_enabled=true` and `updated_enabled=false`. 129 nginx
+  lines were checked: every one has `rid=` and none has a query string. A line looks like
+  `2026-12-15T02:01:16+00:00 172.18.0.1 "iam.hospital.test" "GET /realms/hospital/.well-known/openid-configuration" 200 6706 0.224 "curl/8.7.1" rid=6daef296b397ee4759ed2d07246d2a4f`.
+- *"Who disabled this user, and when?" is answered by two records.* Actor `sam.it.admin` (master
+  realm, id `8781d47f-7351-48ad-b2c9-557c415aa343`) disabled `no.group` at 2026-12-15 03:09:53 UTC
+  (22:09:53 EST) from 172.18.0.1. A second event three seconds later is the console saving on
+  the toggle and again on the Save button. The answer was corroborated by the live pod log and,
+  after an export and a fetch, by the archive file
+  `2026-12-15/keycloak-74f565f979-xsfpz.keycloak.20261215T031053Z.jsonl.gz` alone. When only one
+  of the two records has the change, the script prints `not corroborated`. After the account was
+  enabled again the history still listed both events.
+- *Exports.* The first successful run reported `{"pods": 5, "files": 7, "lines": 883}`; later runs
+  7 pods, 5 files, 118 lines and 7 pods, 3 files, 249 lines. `audit_fetch.sh` copied 21 files and
+  every SHA-256 matched.
+- *Storage.* In the 21-file copy the archive files measured 3617 bytes for 2026-12-12, 5640 for
+  12-13, 5221 for 12-14 and 46076 in 18 files for 12-15 (a partial day with manual exports). The
+  2 GiB volume holds 2190 days if the daily compressed log stays under about 0.98 MB. The
+  database's event tables were not measured. These are the volumes of a system with a few demo
+  users; a hospital's would be orders of magnitude larger and the arithmetic in
+  `docs/audit-logging.md` would have to be redone with its own figure.
+- *The live realm accepted the settings and read them back.* After `apply_realm_settings.py`,
+  every line was `[ OK ]`, `--check` exited 0 and `--file keycloak/realm/hospital-realm.json`
+  exited 0.
+- *Administrator retirement.* `create` was run twice and the second run changed nothing;
+  `status` reported no `FAIL` and 2 named administrators; `drill-break-glass` signed in with
+  password and authenticator code; `retire-bootstrap` checked the automation client, the two
+  enrolled administrators and the break-glass account and deleted the bootstrap user, whose
+  credentials were then refused with HTTP 400; `status` ended `the bootstrap administrator is
+  gone: no temporary administrator exists in the master realm`.
+- *The roles answered as designed.* `test_rbac.sh` printed 49 cases, all matching. See
+  `docs/role-matrix.md` for the table.
+- *Scan results.* The scanner is 0.69.3, pinned by digest. The first scan (2026-12-15 03:18 UTC,
+  `reports/trivy/summary-initial.txt`) and the rescan after the fixes (05:17 UTC,
+  `reports/trivy/summary.txt`) are below. Counts are CRITICAL / HIGH, with the HIGH and CRITICAL
+  findings split into those with a fixed version available and those with none.
+
+  | Image | Before | After |
+  |---|---|---|
+  | Keycloak 0.8.1 | 0 / 5 (4 with a fix, 1 without) | unchanged |
+  | Application (0.6.1, then 0.6.2) | 1 / 64 (18 with a fix, 47 without) | 0 / 56 (9 with a fix, 47 without) |
+  | nginx (1.30.6, then 1.30.7) | 5 / 28 (33 with a fix, 0 without) | 0 / 14 (14 with a fix, 0 without) |
+  | PostgreSQL 17.12 | 2 / 102 (38 with a fix, 66 without) | unchanged |
+  | Python base image | 0 / 61 (14 with a fix, 47 without) | unchanged |
+
+- *The application's nine fixable findings were two causes.* `trivy_where.py` placed Authlib at
+  `usr/local/lib/python3.13/site-packages/authlib-1.6.12.dist-info/METADATA` (four findings,
+  including the CRITICAL one, fixed by Authlib 1.9.1), and placed msgpack, urllib3 and setuptools
+  in the `Python` target with no path. Those three are the copies that pip 26.2.2 bundles inside
+  itself (`msgpack` 1.1.2, `urllib3` 2.7.0, `setuptools` 70.3.0). The running application never
+  calls pip, so `python -m pip uninstall -y pip` was added after the requirements install, and the
+  five findings that came from these bundled copies (msgpack twice, setuptools once, urllib3
+  twice) were gone in the rescan; they remain in the unmodified Python base image, whose count did
+  not change. Authlib 1.9.1 was tested first with the real Keycloak, nginx and gunicorn in a
+  test environment outside the cluster (19 passed), and on the cluster `test_sso.py grid` passed 20 of 20.
+- *nginx 1.30.7 closed the five CRITICAL findings and fourteen HIGH ones.* It was released on
+  2026-11-18 with fixes that 1.30.6 does not have, among them an HTTP/2 flow-control
+  memory-corruption flaw (CVE-2026-123007); the proxy serves HTTP/2, and `curl --http2` returned
+  `200 HTTP/2` on the new image. The 14 HIGH findings that remain are Alpine packages
+  (busybox, busybox-binsh, ssl_client; libcrypto3 and libssl3; libxml2, seven findings), whose
+  fixes are not in the 1.30.7 image yet: the image repository updates its Alpine base only with a
+  new nginx release. The two OpenSSL findings (CVE-2026-107494 and CVE-2026-124709) concern QUIC,
+  and the nginx configuration has no QUIC listener, only `listen 8080` and `listen 8443 ssl`, and
+  loads no modules. The reasoning for each accepted finding is in `docs/image-security.md`.
+- *Pulling the Python tag again changed the digest and not the packages.* The new digest has the
+  same Debian package versions (`libc6` `deb13u5`, `openssl` 3.5.9-1~deb13u1), while fixed
+  versions (`deb13u6`, 3.5.10-1~deb13u1) exist, so the Debian fixes are not in the official image yet. A derived image that runs `apt-get upgrade` (or
+  `apk upgrade` for nginx) is the way to take a fix sooner, and was not needed for any finding that
+  can be reached.
+- *The two CRITICAL findings in PostgreSQL have reasons.* `libxml2` has no fixed version in
+  Debian; PostgreSQL's XML functions are not used by Keycloak, and only Keycloak and the backup Job
+  can reach the database (network policy). The other is the Go standard library v1.24.6 inside
+  `usr/local/bin/gosu` (confirmed by `trivy_where.py`); `gosu` does not run here, because the pod
+  starts as user 999 and the entrypoint drops privileges only when it starts as root. The five HIGH
+  findings in Keycloak (guava, glibc three times, and OpenJDK with no fix) are accepted until the
+  next Keycloak patch release.
+- *The regression checks on the new images passed.* `test_sso.py grid` 20 passed, 0 failed;
+  `test_sso.py admin` 6 passed; `check_logs_clean.sh` 11 passed, 0 failed. The final
+  `verify_phase6.sh` printed `0 failure(s), 1 warning(s)`; the warning is `CRITICAL findings remain
+  in: postgres (2)`.
+- *Master realm events and administrator events were off by default.* Without Phase 6, a sign-in
+  to the administration console and every change made through it left no record in Keycloak.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Manifests and pinned versions | The Keycloak and application manifests use `KEYCLOAK_LOCAL_IMAGE` and `APP_LOCAL_IMAGE`; the exporter runs `PYTHON_IMAGE`; `sync_image_pins.py --check` finds no difference; the realm file holds the same values as the live realm; the blocklist file is what `build_blocklist.py` writes; no admission warning at the `restricted` level |
+| Running workloads | Every pod Running or Completed; no pod except the exporter mounts an API token |
+| Logs | The Keycloak log is JSON (every line parsed); every nginx line ends with a 32-character request id; `check_logs_clean.sh` 11 searches, 0 matches |
+| Audit events | `test_audit.py` 15 passed, 0 failed: sign-in, wrong password, wrong code, group change and disable are each found with the expected fields; no stored representation holds a password |
+| Audit export | CronJob at minute 7 of every hour, `Forbid`, not suspended; claim `audit-archive` Bound; last export within 130 minutes; the exporter's Role allows `get` and `list` on pods and `get` on `pods/log` only; archive copied with every SHA-256 matching |
+| Who disabled this user | Actor, time and address found in the database events, the pod log and the archive; `not corroborated` printed when only one source has it |
+| Realm and administrators | `apply_realm_settings.py --check` 0 differences; `admin_setup.py status` no `FAIL`, 2 named administrators with TOTP; break-glass sign-in succeeded; bootstrap administrator refused (HTTP 400); Secret `keycloak-admin` absent; blocklist mounted in the Keycloak pod |
+| Kubernetes roles | `test_rbac.sh` 49 of 49 as designed |
+| Image scan | Scanner pinned by digest; before and after summaries kept in `reports/trivy/`; nginx 0 CRITICAL after the update; application 0 CRITICAL after the update; PostgreSQL's 2 CRITICAL accepted with reasons |
+| Earlier phases | `test_sso.py grid` 20 passed, `test_sso.py admin` 6 passed, HTTP/2 200 from the proxy |
+| The whole phase | `verify_phase6.sh`: 0 failure(s), 1 warning (the accepted PostgreSQL findings) |
+
+### State at the end of Part 2, Phase 6
+
+```
+hospital-iam/
+  versions.env              nginx/nginx-unprivileged 1.30.7 and Python base by digest; TRIVY_IMAGE;
+                            KEYCLOAK_LOCAL_IMAGE hospital-iam-keycloak:0.8.1; APP_LOCAL_IMAGE hospital-iam-app:0.6.2
+  app/
+    Dockerfile              gunicorn access-log format without the query string; pip removed after install
+    requirements.txt        Authlib 1.9.1, urllib3 2.8.0
+  keycloak/realm/
+    hospital-realm.json     retention 90 d / 365 d, blocklist in the password policy, no offline_access
+  k8s/base/
+    audit.yaml              ServiceAccount, Role, RoleBinding, PVC audit-archive, CronJob audit-export
+    audit/export_logs.py    the exporter, turned into a ConfigMap by kustomize
+    rbac.yaml               Roles iam-viewer and iam-operator, bound to groups
+    blocklist/              hospital-blocklist.txt, turned into a ConfigMap by kustomize
+    keycloak.yaml           image 0.8.1, JSON log, blocklist volume, keycloak-admin Secret optional
+    nginx.yaml              rid= in the log, X-Request-Id to the backends, image 1.30.7
+    kustomization.yaml      lists audit.yaml and rbac.yaml and two generated ConfigMaps
+  scripts/
+    kc_auth.py  admin_setup.py  apply_realm_settings.py  build_blocklist.py
+    audit_export_now.sh  audit_fetch.sh  audit_query.py  test_audit.py  check_logs_clean.sh
+    test_rbac.sh  pin_image.sh  sync_image_pins.py  scan_images.sh  trivy_where.py
+    build_app_image.sh  verify_phase6.sh
+  reports/trivy/
+    summary-initial.txt     the first scan
+    summary.txt             the scan after the fixes (the per-image JSON files are git-ignored)
+  docs/
+    audit-logging.md        what is logged, kept and how it is searched
+    image-security.md       scan findings, actions, accepted reasons, rebuild policy
+    role-matrix.md          now also the Kubernetes roles
+  audit-archive/            git-ignored: copies of the exported logs
+```
+
+In the cluster, Keycloak logs JSON and the hourly export keeps it for six years on its own
+volume; two named administrators with an authenticator and one sealed break-glass account replace
+the bootstrap administrator, and the automation client carries the scripts. On the workstation,
+the administrators' initial passwords and the break-glass credentials are in
+`~/.hospital-iam-admin/`. The runbooks and the requirements mapping are not done.
+
+### Limitations
+
+- *The archive can be up to an hour behind.* A log written after the last export is lost if its
+  pod is replaced before the next one, which is why every procedure that replaces a pod begins with
+  `audit_export_now.sh`. For a container that restarted, the exporter also reads the previous container's log, within what
+  the node still holds.
+- *The archive is on the same node as the database.* The `audit-archive` volume has the same
+  failure domain as the other two. The copy that `audit_fetch.sh` makes on the workstation is the
+  only one outside the cluster, and it is made by hand. The archive is not encrypted and not
+  signed: the SHA-256 beside each file detects a damaged copy, not a file replaced together with
+  its hash.
+- *Nothing alerts.* No rule watches for repeated failed sign-ins, a disabled administrator, a
+  failed export or an archive nearing full. `verify_phase6.sh` shows the age of the last export
+  and a failed Job stays in the history, but only someone who looks sees either.
+- *Search is by script.* There is no log database; a question outside what `audit_query.py`
+  answers means reading the archived files.
+- *The retention periods are a proposal.* HIPAA sets no period for audit logs. 90, 365 and 2190
+  days are the values chosen here; a hospital's compliance office would decide its own.
+- *Actor names depend on the account.* An administrator's id resolves to a username only while
+  the account exists, so named administrators are disabled and not deleted.
+- *The roles are narrower than they look.* "No Secrets" means the Kubernetes API will not return a
+  Secret to these groups. An operator who may create a Job or patch a Deployment can still make a
+  pod that mounts one, so operators have to be trusted with what they run. The roles were proven
+  by impersonation; a kind cluster has no Keycloak-to-Kubernetes authentication, so who may be in
+  the groups was not tested. Kubernetes API-server audit logging, which would record who changed
+  the cluster, is not enabled.
+- *`apply_realm_settings.py` states the values twice,* in the script and in the realm file; the
+  `--file` check keeps them equal, and a change has to be made in both.
+- *Accepted scan findings.* The PostgreSQL image's two CRITICAL findings, Keycloak's five HIGH
+  findings, nginx's fourteen HIGH Alpine findings and the Python base image's HIGH findings remain,
+  each with the reason in `docs/image-security.md`. A scan is a statement about one moment: new
+  findings appear without any change to the images.
+- *The sample application's access log was not seen on the cluster before the format was set.*
+  The default format's logging of the sign-in code was observed outside the cluster and the fix
+  was in place from the first cluster run, so the claim that the cluster never logged a code
+  rests on the format and on `check_logs_clean.sh`, not on a before-and-after comparison.
+- *Brute-force lockout was not repeated on 26.8.2.* The realm settings are unchanged and the
+  sign-in and role checks pass; the lockout itself was last exercised on 26.7.4.
+- *The result of Authlib 1.9.1 outside the cluster* (19 passed) was measured in a test environment with
+  the real Keycloak, nginx and gunicorn; the cluster's own result is the 20 of 20 above.
+- *Two points left open by Phase 5 were not changed.* The server runs its clustering layer (JGroups
+  discovery through the database) with a single member, and the SCIM feature is on server-wide in
+  26.8, with `scimApiEnabled` false in the hospital realm (checked by `apply_realm_settings.py`).
+  Neither was switched off in this phase.
