@@ -10,7 +10,7 @@ is not tied to a person. This script sets up what replaces it in the master real
   break-glass account    one sealed account, password and authenticator secret written to a file
                          outside the repository, for the day the named accounts cannot be used
   iam-automation client  a service-account client for the repository's scripts; its roles cover the
-                         hospital realm (and read-only on the master realm), not the whole server
+                         hospital realm (and read-only on the master realm, events included), not the whole server
   master realm audit     events and administrator events switched on, TOTP enrolment made the
                          default for every new master account, a password policy and brute-force
                          protection for the master realm
@@ -27,6 +27,13 @@ Subcommands (run from the repository root, with the environment loaded: . script
                                                         sealed credentials work
     python3 scripts/admin_setup.py retire-bootstrap     delete the bootstrap administrator, after
                                                         checking that its replacements work
+    python3 scripts/admin_setup.py break-glass-code     print the current six-digit authenticator code of the
+                                                        break-glass account, computed from the sealed file
+                                                        (the secret itself is never printed)
+    python3 scripts/admin_setup.py rotate-break-glass   give the break-glass account a new password and
+                                                        a new authenticator secret and write them to the
+                                                        sealed file; asks for the sign-in of a named
+                                                        administrator (password and authenticator code)
 
 Files are written to ADMIN_SECRETS_DIR (default ~/.hospital-iam-admin, mode 700), each with mode 600:
     initial-passwords.txt   the temporary passwords of the named administrators
@@ -37,9 +44,13 @@ Environment:
     KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD   for create and retire-bootstrap
     KC_AUTOMATION_CLIENT_SECRET     the secret the iam-automation client is given (create) or uses
     KEYCLOAK_ADMIN_URL              default: a temporary kubectl port-forward to the keycloak Deployment
-    ADMIN_URL, CA_FILE              for drill-break-glass (defaults as in scripts/test_sso.py)
+    ADMIN_URL, CA_FILE              for drill-break-glass and rotate-break-glass (defaults as in scripts/test_sso.py)
+    ROTATE_ADMIN_USERNAME           rotate-break-glass: the named administrator (asked for if unset); the
+                                    password and the authenticator code are always asked for, never read
+                                    from the environment
 """
 import base64
+import getpass
 import hashlib
 import json
 import os
@@ -67,7 +78,7 @@ AUTOMATION_ID = os.environ.get("KC_AUTOMATION_CLIENT_ID", "iam-automation")
 # management roles, "master-realm" the master realm's.
 HOSPITAL_ROLES = ["view-realm", "manage-realm", "view-users", "manage-users", "query-users", "query-groups",
                   "view-clients", "manage-clients", "query-clients", "view-events", "manage-events"]
-MASTER_ROLES = ["view-realm", "view-users"]
+MASTER_ROLES = ["view-realm", "view-users", "view-events"]
 
 # Master realm settings (days are written as seconds, as Keycloak stores them).
 USER_EVENTS_SECONDS = 90 * 86400
@@ -426,6 +437,12 @@ def read_break_glass():
     return user.group(1), password.group(1), secret.group(1)
 
 
+def cmd_code():
+    _, _, b32 = read_break_glass()
+    now = time.time()
+    print("%s   (valid for %d more seconds)" % (t.totp_code(b32, int(now // 30)), 30 - int(now % 30)))
+
+
 def cmd_drill():
     user, password, b32 = read_break_glass()
     person = t.Person(user)
@@ -455,6 +472,109 @@ def cmd_drill():
         info("this sign-in is recorded in the master realm's events; run the drill rarely and note it in the change log")
     else:
         bad("the sign-in ended at %s (HTTP %s)" % (page.url.split("?")[0], page.status))
+
+
+# --------------------------------------------------------------------------------------
+# rotate-break-glass
+# --------------------------------------------------------------------------------------
+class NamedApi(Api):
+    """The admin API signed in as a named administrator: password and a current authenticator code,
+    asked for here and used once; later tokens come from the refresh token."""
+
+    def __init__(self, base, username, password, code):
+        Api.__init__(self, base)
+        self.refresh = None
+        status, body = self.call("POST", "/realms/master/protocol/openid-connect/token", auth=False, form={
+            "grant_type": "password", "client_id": "admin-cli", "username": username, "password": password, "totp": code})
+        if status != 200:
+            sys.exit("Keycloak refused the sign-in of %s (HTTP %s). Check the password and use a code that has not been used yet." % (username, status))
+        self.token, self.token_time, self.refresh = body["access_token"], time.time(), body.get("refresh_token")
+
+    def _token(self):
+        if time.time() - self.token_time < 40:
+            return self.token
+        status, body = self.call("POST", "/realms/master/protocol/openid-connect/token", auth=False, form={
+            "grant_type": "refresh_token", "client_id": "admin-cli", "refresh_token": self.refresh})
+        if status != 200:
+            sys.exit("The named administrator's session ended during the rotation (HTTP %s); rerun the command." % status)
+        self.token, self.token_time, self.refresh = body["access_token"], time.time(), body.get("refresh_token", self.refresh)
+        return self.token
+
+
+def cmd_rotate(base):
+    if not os.path.exists(t.CA_FILE):
+        sys.exit("%s not found. Run from the repository root." % t.CA_FILE)
+    username = os.environ.get("ROTATE_ADMIN_USERNAME") or input("Named administrator: ").strip()
+    password = getpass.getpass("Password of %s: " % username)
+    code = input("Authenticator code of %s: " % username).strip()
+    api = NamedApi(base, username, password, code)
+    ok("signed in as %s" % username)
+    user = find_user(api, BREAK_GLASS_USER)
+    if not user:
+        sys.exit("The account %s does not exist; run `create` first." % BREAK_GLASS_USER)
+    uid = user["id"]
+    new_password = random_password(32)
+    status, body = api.call("PUT", "/admin/realms/master/users/%s/reset-password" % uid,
+                            data={"type": "password", "value": new_password, "temporary": False})
+    if status != 204:
+        sys.exit("Could not set the new password (HTTP %s): %s" % (status, body))
+    ok("new password set")
+    status, creds = api.call("GET", "/admin/realms/master/users/%s/credentials" % uid)
+    for c in creds if status == 200 else []:
+        if c["type"] == "otp":
+            api.call("DELETE", "/admin/realms/master/users/%s/credentials/%s" % (uid, c["id"]))
+    user = find_user(api, BREAK_GLASS_USER)
+    user["requiredActions"] = ["CONFIGURE_TOTP"]
+    status, body = api.call("PUT", "/admin/realms/master/users/%s" % uid, data=user)
+    if status != 204:
+        sys.exit("Could not require a new authenticator (HTTP %s)." % status)
+    ok("old authenticator removed; a new one is required at the next sign-in")
+    # Enrol the new authenticator through the sign-in page, as the account's own first sign-in would.
+    person = t.Person(BREAK_GLASS_USER)
+    person.password = new_password
+    console = t.ADMIN_URL + "/admin/master/console/"
+    verifier = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    start = t.ADMIN_URL + "/realms/master/protocol/openid-connect/auth?" + urllib.parse.urlencode({
+        "client_id": "security-admin-console", "redirect_uri": console, "response_type": "code",
+        "scope": "openid", "code_challenge": challenge, "code_challenge_method": "S256"})
+    browser = t.NoProxyOpener()
+    page = browser.request(start)
+    form = page.form("kc-form-login")
+    if not form:
+        sys.exit("The sign-in page did not appear at %s (HTTP %s). The password has already changed: the new one is not saved anywhere; rerun the command." % (t.ADMIN_URL, page.status))
+    form["fields"].update({"username": person.username, "password": person.password})
+    page = browser.request(urllib.parse.urljoin(page.url, form["action"]), form["fields"])
+    form = page.form("kc-totp-settings-form")
+    raw = form["fields"].get("totpSecret") if form else None
+    if not raw:
+        sys.exit("The authenticator enrolment page did not appear (page: %s). The password has already changed; rerun the command." % t.classify(page))
+    person.secret = base64.b32encode(raw.encode()).decode().rstrip("=")
+    form["fields"].update({"totp": person.next_code(), "userLabel": "break-glass"})
+    page = browser.request(urllib.parse.urljoin(page.url, form["action"]), form["fields"])
+    if not (page.status == 200 and page.url.startswith(console)):
+        sys.exit("The enrolment did not finish (page: %s). The password has already changed; rerun the command." % t.classify(page))
+    ok("new authenticator enrolled")
+    issuer = urllib.parse.quote("Hospital IAM break-glass")
+    text = ("Break-glass administrator (Part 2, Phase 6; rotated %s). Sealed: use only when no named administrator can sign in.\n"
+            "Every use appears in the master realm's events and in the exported audit log.\n\n"
+            "username          %s\n"
+            "password          %s\n"
+            "authenticator     %s   (base32 secret; time-based, 6 digits, 30 seconds, SHA-1)\n"
+            "otpauth URI       otpauth://totp/%s:%s?secret=%s&issuer=%s&digits=6&period=30\n"
+            % (time.strftime("%Y-%m-%d"), BREAK_GLASS_USER, new_password, person.secret, issuer, BREAK_GLASS_USER, person.secret, issuer))
+    secure_write(BREAK_GLASS_FILE, text)
+    ok("new credentials written to %s (mode 600); the old ones no longer work" % BREAK_GLASS_FILE)
+    user = find_user(api, BREAK_GLASS_USER)
+    if user and user.get("requiredActions"):
+        user["requiredActions"] = []
+        api.call("PUT", "/admin/realms/master/users/%s" % uid, data=user)
+    api.call("POST", "/admin/realms/master/users/%s/logout" % uid)
+    ok("the rotation's own sessions were ended")
+    # The enrolment used this 30-second step's code; Keycloak refuses a code twice, so wait for the next step.
+    time.sleep(30 - time.time() % 30 + 1)
+    cmd_drill()
+    info("the rotation signed in as the break-glass account (enrolment) and the drill once more; all appear in the master realm's events")
 
 
 # --------------------------------------------------------------------------------------
@@ -505,10 +625,12 @@ def cmd_retire(base):
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("create", "status", "drill-break-glass", "retire-bootstrap"):
+    if len(sys.argv) < 2 or sys.argv[1] not in ("create", "status", "drill-break-glass", "retire-bootstrap", "rotate-break-glass", "break-glass-code"):
         sys.exit(__doc__)
     cmd = sys.argv[1]
-    if cmd == "drill-break-glass":
+    if cmd == "break-glass-code":
+        cmd_code()
+    elif cmd == "drill-break-glass":
         if not os.path.exists(t.CA_FILE):
             sys.exit("%s not found. Run from the repository root." % t.CA_FILE)
         cmd_drill()
@@ -523,6 +645,8 @@ def main():
                 cmd_create(base, sys.argv[2:])
             elif cmd == "status":
                 cmd_status(base)
+            elif cmd == "rotate-break-glass":
+                cmd_rotate(base)
             else:
                 cmd_retire(base)
         finally:

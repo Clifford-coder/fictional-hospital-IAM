@@ -18,3 +18,6 @@ kubeconfig
 reports/trivy/*.json
 reports/trivy/*.err
 audit-archive/
+
+# Part 2, Phase 7
+access-review/
