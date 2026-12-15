@@ -75,6 +75,8 @@ if [ "$up" = 1 ]; then
   if [ "$iss" = "https://iam.hospital.test/realms/hospital" ]; then ok "the discovery document reports the public issuer $iss"; else fail "the discovery document's issuer is '${iss:-unreadable}'"; fi
   realm_out=$(python3 - "$P_HTTP" <<'PY'
 import json, os, sys, urllib.request, urllib.parse
+sys.path.insert(0, "scripts")
+import kc_auth
 KC = "http://localhost:%s" % sys.argv[1]
 def call(path, token=None, form=None):
     data = urllib.parse.urlencode(form).encode() if form else None
@@ -82,11 +84,10 @@ def call(path, token=None, form=None):
     if token: req.add_header("Authorization", "Bearer " + token)
     return json.load(urllib.request.urlopen(req, timeout=30))
 try:
-    tok = call("/realms/master/protocol/openid-connect/token", form={"client_id": "admin-cli", "grant_type": "password",
-              "username": os.environ["KC_BOOTSTRAP_ADMIN_USERNAME"], "password": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"]})["access_token"]
+    tok = call("/realms/master/protocol/openid-connect/token", form=kc_auth.token_form())["access_token"]
 except Exception as e:
     print("[FAIL] the administrator sign-in failed (%s)" % e); sys.exit(0)
-print("[ OK ] the administrator can sign in with the values from .env")
+print("[ OK ] %s can sign in with the values from .env" % kc_auth.describe())
 want_roles = {"nurse", "physician", "scheduler", "report-analyst", "compliance-auditor", "it-admin"}
 want_groups = {"Nursing", "Medicine", "Front Desk", "Analytics", "Compliance", "IT"}
 want_clients = {"ehr-demo", "wiki-demo", "dashboard-demo"}

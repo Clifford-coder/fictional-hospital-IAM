@@ -1,0 +1,156 @@
+# The audit log archive (Part 2, Phase 6).
+#   ServiceAccount audit-exporter   the only account in the namespace that mounts an API token
+#   Role           audit-exporter   read pods and pod logs in this namespace; nothing else
+#   PVC            audit-archive    where the exported logs are kept, separate from the database
+#                                   and from the backup volume
+#   ConfigMap      audit-exporter-script   generated from audit/export_logs.py by kustomize
+#   CronJob        audit-export     runs every hour at minute 7
+# The Job reads each pod's log since the previous export and writes compressed JSON-lines files
+# with a SHA-256 beside each (see export_logs.py), and deletes files older than RETAIN_DAYS.
+# It runs the pinned Python image (standard library only) as an unprivileged user and meets the
+# "restricted" Pod Security level.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: audit-exporter
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: audit-export
+    app.kubernetes.io/part-of: hospital-iam
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: audit-exporter
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: audit-export
+    app.kubernetes.io/part-of: hospital-iam
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: audit-exporter
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: audit-export
+    app.kubernetes.io/part-of: hospital-iam
+subjects:
+  - kind: ServiceAccount
+    name: audit-exporter
+    namespace: hospital-iam
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: audit-exporter
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: audit-archive
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: audit-export
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: audit-export
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: audit-export
+    app.kubernetes.io/component: audit
+    app.kubernetes.io/part-of: hospital-iam
+spec:
+  schedule: "7 * * * *"
+  timeZone: "Etc/UTC"
+  # Never two exports at once; an export missed while the cluster was down still runs for an hour.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: audit-export
+        app.kubernetes.io/part-of: hospital-iam
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: audit-export
+            app.kubernetes.io/component: audit
+            app.kubernetes.io/part-of: hospital-iam
+        spec:
+          serviceAccountName: audit-exporter
+          # This is the one pod in the namespace that needs the API token.
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: export
+              image: python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "-I", "/scripts/export_logs.py"]
+              env:
+                # Six years: the period HIPAA sets for retaining required documentation
+                # (45 CFR 164.316(b)(2)). HIPAA sets no period for audit logs themselves, so this
+                # follows that rule by analogy; the reasoning is in docs/build-process.md.
+                - name: RETAIN_DAYS
+                  value: "2190"
+                - name: ARCHIVE_DIR
+                  value: /archive
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              volumeMounts:
+                - name: archive
+                  mountPath: /archive
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: archive
+              persistentVolumeClaim:
+                claimName: audit-archive
+            - name: script
+              configMap:
+                name: audit-exporter-script
+                defaultMode: 0555
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi

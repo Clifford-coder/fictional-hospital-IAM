@@ -15,7 +15,8 @@ Usage (from the repository root, with Keycloak running):
     python3 keycloak/demo/load_demo_users.py --remove   # delete the same users
 
 Environment:
-    KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD   admin sign-in
+    KC_AUTOMATION_CLIENT_SECRET   admin sign-in (scripts/kc_auth.py); before Phase 6 retired the
+                                  bootstrap administrator: KC_BOOTSTRAP_ADMIN_USERNAME and _PASSWORD
     DEMO_USER_PASSWORD     required to create users; at least 14 characters
     KEYCLOAK_URL           default http://localhost:8080
     REALM                  default hospital
@@ -67,13 +68,22 @@ def call(method, url, token=None, data=None, form=None):
 
 
 def admin_token():
-    user = os.environ.get("KC_BOOTSTRAP_ADMIN_USERNAME")
-    pw = os.environ.get("KC_BOOTSTRAP_ADMIN_PASSWORD")
-    if not user or not pw:
-        raise KeycloakError("Load your .env first:  set -a; . ./.env; set +a")
-    status, body = call("POST", f"{KC}/realms/master/protocol/openid-connect/token",
-                        form={"client_id": "admin-cli", "grant_type": "password",
-                              "username": user, "password": pw})
+    """The demo loader is also run inside a plain python:slim container, where scripts/ is not
+    present; scripts/kc_auth.py is used when it is, and the bootstrap-administrator variables
+    otherwise."""
+    form = None
+    scripts = os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts")
+    if os.path.exists(os.path.join(scripts, "kc_auth.py")):
+        sys.path.insert(0, scripts)
+        import kc_auth
+        form = kc_auth.token_form()
+    elif os.environ.get("KC_BOOTSTRAP_ADMIN_USERNAME") and os.environ.get("KC_BOOTSTRAP_ADMIN_PASSWORD"):
+        form = {"client_id": "admin-cli", "grant_type": "password",
+                "username": os.environ["KC_BOOTSTRAP_ADMIN_USERNAME"],
+                "password": os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"]}
+    if form is None:
+        raise KeycloakError("Load your .env first:  . scripts/k8s_env.sh")
+    status, body = call("POST", f"{KC}/realms/master/protocol/openid-connect/token", form=form)
     if status != 200:
         raise KeycloakError(f"Keycloak refused the admin sign-in (HTTP {status}): {body}. "
                             "Run scripts/verify_realm.sh for hints.")

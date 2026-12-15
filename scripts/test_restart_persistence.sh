@@ -70,10 +70,7 @@ pf_start() {
   return 1
 }
 admin_token() {
-  curl -fs -d client_id=admin-cli -d grant_type=password \
-       --data-urlencode "username=$KC_BOOTSTRAP_ADMIN_USERNAME" --data-urlencode "password=$KC_BOOTSTRAP_ADMIN_PASSWORD" \
-       "http://localhost:$P_HTTP/realms/master/protocol/openid-connect/token" 2>/dev/null \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])' 2>/dev/null
+  python3 scripts/kc_auth.py token "http://localhost:$P_HTTP" 2>/dev/null
 }
 
 test_postgres() {
@@ -95,7 +92,7 @@ test_keycloak() {
   if ! wait_ready app.kubernetes.io/name=keycloak 180; then bad "the Keycloak pod is not Ready; apply k8s/base/keycloak.yaml first"; return; fi
   if pf_start; then ok "port-forward to Keycloak works"; else bad "could not reach Keycloak through a port-forward"; pf_stop; return; fi
   local tok; tok=$(admin_token)
-  if [ -z "$tok" ]; then bad "the administrator sign-in failed (values in .env must match the Secret keycloak-admin)"; pf_stop; return; fi
+  if [ -z "$tok" ]; then bad "the administrator sign-in failed (KC_AUTOMATION_CLIENT_SECRET in .env must match the iam-automation client)"; pf_stop; return; fi
   local api="http://localhost:$P_HTTP/admin/realms/hospital/users" code
   # remove a leftover from an earlier interrupted run, then create the scratch user
   local id; id=$(curl -fs -H "Authorization: Bearer $tok" "$api?username=restart.check&exact=true" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d[0]["id"] if d else "")' 2>/dev/null)

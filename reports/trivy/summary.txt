@@ -1,0 +1,252 @@
+Image scan summary
+scanner  aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+date     2026-12-15 05:17 UTC
+
+name       image                              CRITICAL     HIGH   with a fix   no fix yet
+keycloak   hospital-iam-keycloak:0.8.1               0        5            4            1
+app        hospital-iam-app:0.6.2                    0       56            9           47
+nginx      nginx/nginx-unprivileged:1.30.7...        0       14           14            0
+postgres   postgres:17.12@sha256:87c8b42f4...        2      102           38           66
+python     python:3.13.18-slim@sha256:168d...        0       61           14           47
+
+Findings
+keycloak   HIGH     CVE-2026-102554    com.google.guava:guava   33.6.0-jre         fixed in 33.7.2-android
+keycloak   HIGH     CVE-2026-136270    glibc                    2.34-290.el9_9     fixed in 2.34-290.el9_9.2
+keycloak   HIGH     CVE-2026-136270    glibc-common             2.34-290.el9_9     fixed in 2.34-290.el9_9.2
+keycloak   HIGH     CVE-2026-136270    glibc-langpack-en        2.34-290.el9_9     fixed in 2.34-290.el9_9.2
+keycloak   HIGH     CVE-2026-91403     java-21-openjdk-headless 1:21.0.13.1.2-1.2.el9 no fix yet
+app        HIGH     CVE-2026-76642     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-78408     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-78409     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-78410     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-54369     libacl1                  2.3.2-2+b1         no fix yet
+app        HIGH     CVE-2026-76642     libblkid1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     libblkid1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     libblkid1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     libblkid1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-136270    libc-bin                 2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+app        HIGH     CVE-2026-136270    libc6                    2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+app        HIGH     CVE-2026-76642     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-76642     libmount1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     libmount1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     libmount1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     libmount1                2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2025-69720     libncursesw6             6.5+20250216-2     no fix yet
+app        HIGH     CVE-2026-76642     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-119373    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+app        HIGH     CVE-2026-119374    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+app        HIGH     CVE-2026-119379    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+app        HIGH     CVE-2026-107494    libssl3t64               3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+app        HIGH     CVE-2026-124709    libssl3t64               3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+app        HIGH     CVE-2026-16742     libsystemd0              257.13-1~deb13u1   no fix yet
+app        HIGH     CVE-2025-69720     libtinfo6                6.5+20250216-2     no fix yet
+app        HIGH     CVE-2026-16742     libudev1                 257.13-1~deb13u1   no fix yet
+app        HIGH     CVE-2026-76642     libuuid1                 2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     libuuid1                 2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     libuuid1                 2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     libuuid1                 2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-124851    libzstd1                 1.5.7+dfsg-1       fixed in 1.5.7+dfsg-1+deb13u1
+app        HIGH     CVE-2026-76642     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-78408     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-78409     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-78410     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+app        HIGH     CVE-2026-76642     mount                    2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     mount                    2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     mount                    2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     mount                    2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2025-69720     ncurses-base             6.5+20250216-2     no fix yet
+app        HIGH     CVE-2025-69720     ncurses-bin              6.5+20250216-2     no fix yet
+app        HIGH     CVE-2026-107494    openssl                  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+app        HIGH     CVE-2026-124709    openssl                  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+app        HIGH     CVE-2026-107494    openssl-provider-legacy  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+app        HIGH     CVE-2026-124709    openssl-provider-legacy  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+app        HIGH     CVE-2026-9538      perl-base                5.40.1-6+deb13u1   no fix yet
+app        HIGH     CVE-2026-76642     util-linux               2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78408     util-linux               2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78409     util-linux               2.41.5-0+deb13u1   no fix yet
+app        HIGH     CVE-2026-78410     util-linux               2.41.5-0+deb13u1   no fix yet
+nginx      HIGH     CVE-2026-140044    busybox                  1.37.0-r31         fixed in 1.37.0-r32
+nginx      HIGH     CVE-2026-140044    busybox-binsh            1.37.0-r31         fixed in 1.37.0-r32
+nginx      HIGH     CVE-2026-107494    libcrypto3               3.5.9-r0           fixed in 3.5.10-r0
+nginx      HIGH     CVE-2026-124709    libcrypto3               3.5.9-r0           fixed in 3.5.9-r2
+nginx      HIGH     CVE-2026-107494    libssl3                  3.5.9-r0           fixed in 3.5.10-r0
+nginx      HIGH     CVE-2026-124709    libssl3                  3.5.9-r0           fixed in 3.5.9-r2
+nginx      HIGH     CVE-2026-11979     libxml2                  2.13.9-r2          fixed in 2.13.9-r5
+nginx      HIGH     CVE-2026-86138     libxml2                  2.13.9-r2          fixed in 2.13.9-r4
+nginx      HIGH     CVE-2026-86139     libxml2                  2.13.9-r2          fixed in 2.13.9-r4
+nginx      HIGH     CVE-2026-86140     libxml2                  2.13.9-r2          fixed in 2.13.9-r4
+nginx      HIGH     CVE-2026-86142     libxml2                  2.13.9-r2          fixed in 2.13.9-r4
+nginx      HIGH     CVE-2026-86143     libxml2                  2.13.9-r2          fixed in 2.13.9-r4
+nginx      HIGH     CVE-2026-86144     libxml2                  2.13.9-r2          fixed in 2.13.9-r3
+nginx      HIGH     CVE-2026-140044    ssl_client               1.37.0-r31         fixed in 1.37.0-r32
+postgres   CRITICAL CVE-2026-6653      libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   CRITICAL CVE-2025-68121     stdlib                   v1.24.6            fixed in 1.24.13, 1.25.7, 1.26.0-rc.3
+postgres   HIGH     CVE-2026-76642     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-78408     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-78409     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-78410     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-24882     dirmngr                  2.4.7-21+deb13u1+b5 no fix yet
+postgres   HIGH     CVE-2026-24882     gnupg                    2.4.7-21+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-24882     gnupg-l10n               2.4.7-21+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-24882     gpg                      2.4.7-21+deb13u1+b5 no fix yet
+postgres   HIGH     CVE-2026-24882     gpg-agent                2.4.7-21+deb13u1+b5 no fix yet
+postgres   HIGH     CVE-2026-24882     gpgconf                  2.4.7-21+deb13u1+b5 no fix yet
+postgres   HIGH     CVE-2026-24882     gpgsm                    2.4.7-21+deb13u1+b5 no fix yet
+postgres   HIGH     CVE-2026-54369     libacl1                  2.3.2-2+b1         no fix yet
+postgres   HIGH     CVE-2026-76642     libblkid1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     libblkid1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     libblkid1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     libblkid1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-136270    libc-bin                 2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+postgres   HIGH     CVE-2026-136270    libc-l10n                2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+postgres   HIGH     CVE-2026-136270    libc6                    2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+postgres   HIGH     CVE-2026-76642     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-76642     libmount1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     libmount1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     libmount1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     libmount1                2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2025-69720     libncursesw6             6.5+20250216-2     no fix yet
+postgres   HIGH     CVE-2026-9538      libperl5.40              5.40.1-6+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-76642     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-119373    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+postgres   HIGH     CVE-2026-119374    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+postgres   HIGH     CVE-2026-119379    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+postgres   HIGH     CVE-2026-107494    libssl3t64               3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+postgres   HIGH     CVE-2026-124709    libssl3t64               3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+postgres   HIGH     CVE-2026-16742     libsystemd-shared        257.13-1~deb13u1   no fix yet
+postgres   HIGH     CVE-2026-16742     libsystemd0              257.13-1~deb13u1   no fix yet
+postgres   HIGH     CVE-2025-69720     libtinfo6                6.5+20250216-2     no fix yet
+postgres   HIGH     CVE-2026-16742     libudev1                 257.13-1~deb13u1   no fix yet
+postgres   HIGH     CVE-2026-76642     libuuid1                 2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     libuuid1                 2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     libuuid1                 2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     libuuid1                 2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-74860     libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   HIGH     CVE-2026-86138     libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   HIGH     CVE-2026-86140     libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   HIGH     CVE-2026-86142     libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   HIGH     CVE-2026-86143     libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   HIGH     CVE-2026-86144     libxml2                  2.12.7+dfsg+really2.9.14-2.1+deb13u3 no fix yet
+postgres   HIGH     CVE-2026-124851    libzstd1                 1.5.7+dfsg-1       fixed in 1.5.7+dfsg-1+deb13u1
+postgres   HIGH     CVE-2026-136270    locales                  2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+postgres   HIGH     CVE-2026-76642     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-78408     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-78409     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-78410     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+postgres   HIGH     CVE-2026-76642     mount                    2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     mount                    2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     mount                    2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     mount                    2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2025-69720     ncurses-base             6.5+20250216-2     no fix yet
+postgres   HIGH     CVE-2025-69720     ncurses-bin              6.5+20250216-2     no fix yet
+postgres   HIGH     CVE-2026-107494    openssl                  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+postgres   HIGH     CVE-2026-124709    openssl                  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+postgres   HIGH     CVE-2026-107494    openssl-provider-legacy  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+postgres   HIGH     CVE-2026-124709    openssl-provider-legacy  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+postgres   HIGH     CVE-2026-9538      perl                     5.40.1-6+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-9538      perl-base                5.40.1-6+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-9538      perl-modules-5.40        5.40.1-6+deb13u1   no fix yet
+postgres   HIGH     CVE-2025-61726     stdlib                   v1.24.6            fixed in 1.24.12, 1.25.6
+postgres   HIGH     CVE-2025-61729     stdlib                   v1.24.6            fixed in 1.24.11, 1.25.5
+postgres   HIGH     CVE-2026-111943    stdlib                   v1.24.6            fixed in 1.26.10, 1.27.3
+postgres   HIGH     CVE-2026-25679     stdlib                   v1.24.6            fixed in 1.25.8, 1.26.1
+postgres   HIGH     CVE-2026-27145     stdlib                   v1.24.6            fixed in 1.25.11, 1.26.4
+postgres   HIGH     CVE-2026-32280     stdlib                   v1.24.6            fixed in 1.25.9, 1.26.2
+postgres   HIGH     CVE-2026-32281     stdlib                   v1.24.6            fixed in 1.25.9, 1.26.2
+postgres   HIGH     CVE-2026-32283     stdlib                   v1.24.6            fixed in 1.25.9, 1.26.2
+postgres   HIGH     CVE-2026-33811     stdlib                   v1.24.6            fixed in 1.25.10, 1.26.3
+postgres   HIGH     CVE-2026-33814     stdlib                   v1.24.6            fixed in 1.25.10, 1.26.3
+postgres   HIGH     CVE-2026-33818     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-39820     stdlib                   v1.24.6            fixed in 1.25.10, 1.26.3
+postgres   HIGH     CVE-2026-39821     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-39822     stdlib                   v1.24.6            fixed in 1.25.12, 1.26.5, 1.27.0-rc.2
+postgres   HIGH     CVE-2026-39836     stdlib                   v1.24.6            fixed in 1.25.10, 1.26.3
+postgres   HIGH     CVE-2026-42499     stdlib                   v1.24.6            fixed in 1.25.10, 1.26.3
+postgres   HIGH     CVE-2026-42504     stdlib                   v1.24.6            fixed in 1.25.11, 1.26.4
+postgres   HIGH     CVE-2026-56853     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-56858     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-56859     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-56860     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-56862     stdlib                   v1.24.6            fixed in 1.25.13, 1.26.6, 1.27.0-rc.3
+postgres   HIGH     CVE-2026-78667     stdlib                   v1.24.6            fixed in 1.26.9, 1.27.2
+postgres   HIGH     CVE-2026-78669     stdlib                   v1.24.6            fixed in 1.26.9, 1.27.2
+postgres   HIGH     CVE-2026-97031     stdlib                   v1.24.6            fixed in 1.26.9, 1.27.2
+postgres   HIGH     CVE-2026-16742     systemd                  257.13-1~deb13u1   no fix yet
+postgres   HIGH     CVE-2026-76642     util-linux               2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78408     util-linux               2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78409     util-linux               2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-78410     util-linux               2.41.5-0+deb13u1   no fix yet
+postgres   HIGH     CVE-2026-124851    zstd                     1.5.7+dfsg-1       fixed in 1.5.7+dfsg-1+deb13u1
+python     HIGH     CVE-2026-76642     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-78408     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-78409     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-78410     bsdutils                 1:2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-54369     libacl1                  2.3.2-2+b1         no fix yet
+python     HIGH     CVE-2026-76642     libblkid1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     libblkid1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     libblkid1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     libblkid1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-136270    libc-bin                 2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+python     HIGH     CVE-2026-136270    libc6                    2.41-12+deb13u5    fixed in 2.41-12+deb13u6
+python     HIGH     CVE-2026-76642     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     liblastlog2-2            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-76642     libmount1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     libmount1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     libmount1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     libmount1                2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2025-69720     libncursesw6             6.5+20250216-2     no fix yet
+python     HIGH     CVE-2026-76642     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     libsmartcols1            2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-119373    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+python     HIGH     CVE-2026-119374    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+python     HIGH     CVE-2026-119379    libsqlite3-0             3.46.1-7+deb13u2   no fix yet
+python     HIGH     CVE-2026-107494    libssl3t64               3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+python     HIGH     CVE-2026-124709    libssl3t64               3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+python     HIGH     CVE-2026-16742     libsystemd0              257.13-1~deb13u1   no fix yet
+python     HIGH     CVE-2025-69720     libtinfo6                6.5+20250216-2     no fix yet
+python     HIGH     CVE-2026-16742     libudev1                 257.13-1~deb13u1   no fix yet
+python     HIGH     CVE-2026-76642     libuuid1                 2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     libuuid1                 2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     libuuid1                 2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     libuuid1                 2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-124851    libzstd1                 1.5.7+dfsg-1       fixed in 1.5.7+dfsg-1+deb13u1
+python     HIGH     CVE-2026-76642     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-78408     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-78409     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-78410     login                    1:4.16.0-2+really2.41.5-0+deb13u1 no fix yet
+python     HIGH     CVE-2026-76642     mount                    2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     mount                    2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     mount                    2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     mount                    2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-114613    msgpack                  1.1.2              fixed in 1.2.3
+python     HIGH     GHSA-6v7p-g79w-8964 msgpack                  1.1.2              fixed in 1.2.1
+python     HIGH     CVE-2025-69720     ncurses-base             6.5+20250216-2     no fix yet
+python     HIGH     CVE-2025-69720     ncurses-bin              6.5+20250216-2     no fix yet
+python     HIGH     CVE-2026-107494    openssl                  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+python     HIGH     CVE-2026-124709    openssl                  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+python     HIGH     CVE-2026-107494    openssl-provider-legacy  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+python     HIGH     CVE-2026-124709    openssl-provider-legacy  3.5.9-1~deb13u1    fixed in 3.5.10-1~deb13u1
+python     HIGH     CVE-2026-9538      perl-base                5.40.1-6+deb13u1   no fix yet
+python     HIGH     CVE-2025-47273     setuptools               70.3.0             fixed in 78.1.1
+python     HIGH     CVE-2026-97687     urllib3                  2.7.0              fixed in 2.8.0
+python     HIGH     CVE-2026-97689     urllib3                  2.7.0              fixed in 2.8.0
+python     HIGH     CVE-2026-76642     util-linux               2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78408     util-linux               2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78409     util-linux               2.41.5-0+deb13u1   no fix yet
+python     HIGH     CVE-2026-78410     util-linux               2.41.5-0+deb13u1   no fix yet

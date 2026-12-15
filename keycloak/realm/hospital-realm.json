@@ -586,7 +586,7 @@
   "requiredCredentials": [
     "password"
   ],
-  "passwordPolicy": "length(14) and notUsername(undefined) and notEmail(undefined) and passwordHistory(5)",
+  "passwordPolicy": "length(14) and notUsername(undefined) and notEmail(undefined) and passwordHistory(5) and passwordBlacklist(hospital-blocklist.txt)",
   "otpPolicyType": "totp",
   "otpPolicyAlgorithm": "HmacSHA1",
   "otpPolicyInitialCounter": 0,
@@ -992,7 +992,6 @@
       "optionalClientScopes": [
         "address",
         "phone",
-        "offline_access",
         "microprofile-jwt"
       ],
       "protocolMappers": [
@@ -1046,7 +1045,6 @@
       "optionalClientScopes": [
         "address",
         "phone",
-        "offline_access",
         "microprofile-jwt"
       ],
       "protocolMappers": [
@@ -1100,7 +1098,6 @@
       "optionalClientScopes": [
         "address",
         "phone",
-        "offline_access",
         "microprofile-jwt"
       ],
       "protocolMappers": [
@@ -1837,7 +1834,6 @@
     "basic"
   ],
   "defaultOptionalClientScopes": [
-    "offline_access",
     "address",
     "phone",
     "microprofile-jwt",
@@ -1854,7 +1850,7 @@
   },
   "smtpServer": {},
   "eventsEnabled": true,
-  "eventsExpiration": 2592000,
+  "eventsExpiration": 7776000,
   "eventsListeners": [
     "jboss-logging"
   ],
@@ -3169,7 +3165,7 @@
     "frontendUrl": "",
     "scimApiEnabled": "false",
     "acr.loa.map": "{}",
-    "adminEventsExpiration": "2592000"
+    "adminEventsExpiration": "31536000"
   },
   "keycloakVersion": "26.7.4",
   "userManagedAccessAllowed": false,

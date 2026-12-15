@@ -1,0 +1,107 @@
+# Who may do what in the hospital-iam namespace (Part 2, Phase 6).
+#   Role iam-viewer     read the workloads and their logs, events and configuration; no Secrets
+#   Role iam-operator   everything the viewer can, plus restart the Deployments and the StatefulSet
+#                       and run the CronJobs' Jobs on demand; no Secrets, no shell in a pod
+# Cluster administration (cluster-admin) is kept for break-glass use and is not granted to anyone
+# by these files. The kind cluster has no user directory, so the Roles are bound to groups; the
+# group names are what a real deployment's authenticator (client certificates or an OpenID Connect
+# issuer) would put on a person. scripts/test_rbac.sh proves each right with `kubectl auth can-i`.
+#
+# Neither Role covers Secrets, pods/exec or pods/portforward. A person who may create a Job or
+# change a Deployment can still make a pod that mounts a Secret; the Roles keep the Kubernetes API
+# from handing Secrets to these groups, they are not a substitute for reviewing what an operator
+# runs (docs/build-process.md, Part 2, Phase 6).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iam-viewer
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: iam-rbac
+    app.kubernetes.io/part-of: hospital-iam
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services", "endpoints", "configmaps",
+                "persistentvolumeclaims", "serviceaccounts"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates", "issuers"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iam-operator
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: iam-rbac
+    app.kubernetes.io/part-of: hospital-iam
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events", "services", "endpoints", "configmaps",
+                "persistentvolumeclaims", "serviceaccounts"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates", "issuers"]
+    verbs: ["get", "list", "watch"]
+  # A rolling restart is a patch of the pod template's restartedAt annotation.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["patch"]
+  # `kubectl create job --from=cronjob/NAME` reads the CronJob and creates a Job; the finished Job
+  # can be removed again.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iam-viewers
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: iam-rbac
+    app.kubernetes.io/part-of: hospital-iam
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: iam-viewers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: iam-viewer
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iam-operators
+  namespace: hospital-iam
+  labels:
+    app.kubernetes.io/name: iam-rbac
+    app.kubernetes.io/part-of: hospital-iam
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: iam-operators
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: iam-operator

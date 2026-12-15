@@ -13,9 +13,10 @@ Subcommands:
                  password and one authenticator code for all three applications) is checked;
                  the address Keycloak records for the sign-in is compared with the one nginx
                  logged.
-    admin        the Keycloak administration console through the admin name: the bootstrap
-                 administrator signs in at https://iam-admin.hospital.test, the admin REST API
-                 answers through the proxy, and the same pages are refused on the public name.
+    admin        the Keycloak administration console through the admin name: the master
+                 realm's sign-in form posts to https://iam-admin.hospital.test, the admin REST
+                 API answers through the proxy, and the same pages are refused on the public
+                 name. (Before Phase 6 retired it, the bootstrap administrator also signed in.)
     revocation   measures how long a signed-in user keeps access after the account is
                  disabled and its Keycloak sessions are ended, and shows that restarting the
                  application removes access at once. Takes up to about six minutes.
@@ -26,7 +27,8 @@ Run from the repository root with the environment loaded (. scripts/k8s_env.sh):
     python3 scripts/test_sso.py revocation
 
 Environment:
-    KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD   admin sign-in (from .env)
+    KC_AUTOMATION_CLIENT_SECRET     the iam-automation client's secret (from .env); see scripts/kc_auth.py
+                                    (before Phase 6 step 6: KC_BOOTSTRAP_ADMIN_USERNAME and _PASSWORD)
     CA_FILE            default cluster-ca.pem (the local CA, exported in Phase 2)
     APPS_URL           default https://apps.hospital.test
     KEYCLOAK_ADMIN_URL default: a temporary kubectl port-forward to the keycloak Deployment
@@ -53,6 +55,9 @@ import urllib.parse
 import urllib.request
 from http.cookiejar import CookieJar
 from html.parser import HTMLParser
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kc_auth
 
 APPS_URL = os.environ.get("APPS_URL", "https://apps.hospital.test").rstrip("/")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://iam.hospital.test").rstrip("/")
@@ -286,22 +291,18 @@ class Admin:
     def __init__(self, base):
         self.base = base.rstrip("/")
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        user = os.environ.get("KC_BOOTSTRAP_ADMIN_USERNAME")
-        password = os.environ.get("KC_BOOTSTRAP_ADMIN_PASSWORD")
-        if not user or not password:
-            sys.exit("Load the environment first:  . scripts/k8s_env.sh")
-        self.user, self.password = user, password
+        if kc_auth.token_form() is None:
+            sys.exit(kc_auth.MISSING)
         self.token = None
         self.token_time = 0
 
     def _token(self):
         if self.token and time.time() - self.token_time < 40:
             return self.token
-        status, body = self.call("POST", "/realms/master/protocol/openid-connect/token", form={
-            "client_id": "admin-cli", "grant_type": "password",
-            "username": self.user, "password": self.password}, auth=False)
+        status, body = self.call("POST", "/realms/master/protocol/openid-connect/token",
+                                 form=kc_auth.token_form(), auth=False)
         if status != 200:
-            sys.exit("The admin sign-in was refused (HTTP %s)." % status)
+            sys.exit("The admin sign-in of %s was refused (HTTP %s)." % (kc_auth.describe(), status))
         self.token, self.token_time = body["access_token"], time.time()
         return self.token
 
@@ -584,8 +585,6 @@ def revocation(admin, max_wait):
 # admin
 # ---------------------------------------------------------------------------------------
 def admin_console():
-    user = os.environ.get("KC_BOOTSTRAP_ADMIN_USERNAME")
-    password = os.environ.get("KC_BOOTSTRAP_ADMIN_PASSWORD")
     verifier = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     console = ADMIN_URL + "/admin/master/console/"
@@ -606,20 +605,30 @@ def admin_console():
     else:
         bad("the master realm's sign-in form posts to %s: run scripts/set_admin_frontend_url.py" % form["action"].split("?")[0])
         return
-    form["fields"].update({"username": user, "password": password})
-    done = browser.request(form["action"], form["fields"])
-    if done.status == 200 and done.url.startswith(console):
-        ok("the bootstrap administrator signed in and reached the administration console")
-    else:
-        bad("the administrator's sign-in ended at %s (HTTP %s)" % (done.url.split("?")[0], done.status))
+    # Until Phase 6 retires it, the bootstrap administrator can also be taken through the console
+    # sign-in. Afterwards the console sign-in needs a named administrator's authenticator, which
+    # a script cannot (and should not) hold: scripts/admin_setup.py status checks those accounts.
+    if kc_auth.mode() == "bootstrap":
+        user = os.environ["KC_BOOTSTRAP_ADMIN_USERNAME"]
+        password = os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"]
+        form["fields"].update({"username": user, "password": password})
+        done = browser.request(form["action"], form["fields"])
+        if done.status == 200 and done.url.startswith(console):
+            ok("the bootstrap administrator signed in and reached the administration console")
+        else:
+            bad("the administrator's sign-in ended at %s (HTTP %s)" % (done.url.split("?")[0], done.status))
+            return
+    token_form = kc_auth.token_form()
+    if token_form is None:
+        bad(kc_auth.MISSING.splitlines()[0])
         return
-    tok = browser.request(ADMIN_URL + "/realms/master/protocol/openid-connect/token", {
-        "client_id": "admin-cli", "grant_type": "password", "username": user, "password": password})
+    tok = browser.request(ADMIN_URL + "/realms/master/protocol/openid-connect/token", token_form)
     try:
         token = json.loads(tok.body)["access_token"]
     except (ValueError, KeyError):
         bad("no admin token was issued through the admin name (HTTP %s)" % tok.status)
         return
+    ok("%s received a token through the admin name" % kc_auth.describe())
     req = urllib.request.Request(ADMIN_URL + "/admin/realms/%s" % REALM, headers={"Authorization": "Bearer " + token})
     try:
         status = browser.opener.open(req, timeout=30).status

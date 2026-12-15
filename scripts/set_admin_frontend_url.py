@@ -17,7 +17,9 @@ Usage (from the repository root, with a port-forward to Keycloak running):
     python3 scripts/set_admin_frontend_url.py --check      # report only, change nothing
 
 Environment:
-    KC_BOOTSTRAP_ADMIN_USERNAME, KC_BOOTSTRAP_ADMIN_PASSWORD   admin sign-in
+    KC_AUTOMATION_CLIENT_SECRET (or, before Phase 6 retires it, KC_BOOTSTRAP_ADMIN_USERNAME and
+    KC_BOOTSTRAP_ADMIN_PASSWORD)   admin sign-in, see scripts/kc_auth.py. --check works with either;
+                       changing the value needs the bootstrap administrator.
     KEYCLOAK_URL     default http://localhost:8080
     ADMIN_FRONTEND_URL   default https://iam-admin.hospital.test
 Standard library only.
@@ -28,6 +30,9 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kc_auth
 
 KC = os.environ.get("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
 TARGET = os.environ.get("ADMIN_FRONTEND_URL", "https://iam-admin.hospital.test").rstrip("/")
@@ -60,14 +65,12 @@ def main():
     if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] != "--check"):
         sys.exit(__doc__)
     check_only = len(sys.argv) == 2
-    user = os.environ.get("KC_BOOTSTRAP_ADMIN_USERNAME")
-    password = os.environ.get("KC_BOOTSTRAP_ADMIN_PASSWORD")
-    if not user or not password:
-        sys.exit("Load the environment first:  . scripts/k8s_env.sh")
-    status, body = call("POST", "/realms/master/protocol/openid-connect/token", form={
-        "client_id": "admin-cli", "grant_type": "password", "username": user, "password": password})
+    form = kc_auth.token_form()
+    if form is None:
+        sys.exit(kc_auth.MISSING)
+    status, body = call("POST", "/realms/master/protocol/openid-connect/token", form=form)
     if status != 200:
-        sys.exit("Keycloak refused the admin sign-in (HTTP %s)." % status)
+        sys.exit("Keycloak refused the admin sign-in of %s (HTTP %s)." % (kc_auth.describe(), status))
     token = body["access_token"]
     status, realm = call("GET", "/admin/realms/master", token)
     if status != 200:
@@ -83,7 +86,10 @@ def main():
     realm.setdefault("attributes", {})["frontendUrl"] = TARGET
     status, body = call("PUT", "/admin/realms/master", token, data=realm)
     if status != 204:
-        sys.exit("Could not update the master realm (HTTP %s): %s" % (status, body))
+        sys.exit("Could not update the master realm (HTTP %s): %s\n"
+                 "Changing the master realm needs a master-realm administrator; the automation client can only "
+                 "read it (--check). Make the change in the administration console as a named administrator "
+                 "(master realm, Realm settings, General, Frontend URL)." % (status, body))
     print("Set the master realm Frontend URL to %s." % TARGET)
 
 

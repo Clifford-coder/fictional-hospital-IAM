@@ -94,7 +94,12 @@ print(" ".join(sorted(k for k,v in d.items() if len(base64.b64decode(v))>0)))' 2
   local want; want=$(printf '%s\n' "$@" | sort | tr '\n' ' ' | sed 's/ $//')
   if [ "$keys" = "$want" ]; then ok "secret $name: $want"; else fail "secret $name has keys '${keys:-none}', expected '$want'"; fi
 }
-check_secret keycloak-admin KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD
+# The bootstrap administrator's Secret exists only until Phase 6 retires that account.
+if kc -n "$NS" get secret keycloak-admin >/dev/null 2>&1; then
+  check_secret keycloak-admin KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD
+else
+  ok "secret keycloak-admin is absent (the bootstrap administrator was retired in Phase 6)"
+fi
 check_secret keycloak-db KC_DB_USERNAME KC_DB_PASSWORD
 check_secret postgres-superuser POSTGRES_PASSWORD
 check_secret client-secrets EHR_CLIENT_SECRET WIKI_CLIENT_SECRET DASHBOARD_CLIENT_SECRET

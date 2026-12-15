@@ -13,3 +13,8 @@ __pycache__/
 backups/
 kubeconfig
 *.kubeconfig
+
+# Part 2, Phase 6
+reports/trivy/*.json
+reports/trivy/*.err
+audit-archive/

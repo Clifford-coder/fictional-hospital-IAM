@@ -55,10 +55,13 @@ data:
 
     # The request log leaves out the query string on purpose: it carries one-time
     # authorization codes (/callback?code=...) and the ID token of a sign-out request
-    # (id_token_hint). The log goes to stdout, where kubectl logs reads it. $remote_addr is the address nginx sees; it is also what is passed on to
-    # Keycloak and what appears in Keycloak's audit events.
+    # (id_token_hint). The log goes to stdout, where kubectl logs reads it. $remote_addr is the
+    # address nginx sees; it is also what is passed on to Keycloak and what appears in Keycloak's
+    # audit events. rid= is nginx's unique request identifier, appended last so that the fields
+    # before it keep their positions; it is passed on to the backends as X-Request-Id so that one
+    # request can be followed from the proxy to the application.
     log_format hospital '$time_iso8601 $remote_addr "$host" "$request_method $uri" '
-                        '$status $body_bytes_sent $request_time "$http_user_agent"';
+                        '$status $body_bytes_sent $request_time "$http_user_agent" rid=$request_id';
     access_log /var/log/nginx/access.log hospital;
 
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -184,6 +187,7 @@ data:
     proxy_set_header X-Forwarded-Proto https;
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-Port 443;
+    proxy_set_header X-Request-Id $request_id;
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -235,7 +239,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: nginx
-          image: nginxinc/nginx-unprivileged:1.30.6-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+          image: nginx/nginx-unprivileged:1.30.7-alpine@sha256:0c53a1f2890c3526bfd201440f0fd3970e5b78f80630f58284aad0d34b5ec7bd
           ports:
             - name: https
               containerPort: 8443

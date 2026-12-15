@@ -5,7 +5,29 @@ resources:
   - pki.yaml
   - postgres.yaml
   - backup.yaml
+  - audit.yaml
+  - rbac.yaml
   - keycloak.yaml
   - app.yaml
   - nginx.yaml
   - networkpolicies.yaml
+
+# ConfigMaps built from files. kustomize appends a hash of the content to each name and rewrites the
+# references, so changing a file changes the name and the workload that mounts it restarts.
+configMapGenerator:
+  - name: audit-exporter-script
+    namespace: hospital-iam
+    files:
+      - export_logs.py=audit/export_logs.py
+    options:
+      labels:
+        app.kubernetes.io/name: audit-export
+        app.kubernetes.io/part-of: hospital-iam
+  - name: keycloak-password-blocklist
+    namespace: hospital-iam
+    files:
+      - hospital-blocklist.txt=blocklist/hospital-blocklist.txt
+    options:
+      labels:
+        app.kubernetes.io/name: keycloak
+        app.kubernetes.io/part-of: hospital-iam

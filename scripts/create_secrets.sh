@@ -20,7 +20,13 @@ fi
 # Every value must be present and limited to letters, digits, '.', '_' and '-'.
 # (The shell and docker/kubectl read other characters differently; see the Phase 0 notes.)
 BAD=0
-for v in KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD KEYCLOAK_DB_PASSWORD POSTGRES_PASSWORD \
+# The bootstrap administrator is only for the first start of a new installation. Phase 6 retires it
+# (scripts/admin_setup.py); an .env without its two values then has no Secret keycloak-admin.
+BOOTSTRAP=0
+if [ -n "${KC_BOOTSTRAP_ADMIN_USERNAME:-}" ] || [ -n "${KC_BOOTSTRAP_ADMIN_PASSWORD:-}" ]; then BOOTSTRAP=1; fi
+CHECK_VARS="KEYCLOAK_DB_PASSWORD POSTGRES_PASSWORD"
+if [ "$BOOTSTRAP" -eq 1 ]; then CHECK_VARS="KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD $CHECK_VARS"; fi
+for v in $CHECK_VARS \
          EHR_CLIENT_SECRET WIKI_CLIENT_SECRET DASHBOARD_CLIENT_SECRET APP_SECRET_KEY DEMO_USER_PASSWORD; do
   eval "val=\${$v:-}"
   if [ -z "$val" ]; then echo ".env: $v is empty."; BAD=1
@@ -46,7 +52,11 @@ mk() {
 }
 FAILED=0
 echo "Creating Secrets in namespace $NS (context $CTX):"
-mk keycloak-admin     KC_BOOTSTRAP_ADMIN_USERNAME=KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD=KC_BOOTSTRAP_ADMIN_PASSWORD
+if [ "$BOOTSTRAP" -eq 1 ]; then
+  mk keycloak-admin   KC_BOOTSTRAP_ADMIN_USERNAME=KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD=KC_BOOTSTRAP_ADMIN_PASSWORD
+else
+  echo "  (no bootstrap administrator in .env: secret/keycloak-admin not created)"
+fi
 mk keycloak-db        KC_DB_USERNAME=KEYCLOAK_DB_USER KC_DB_PASSWORD=KEYCLOAK_DB_PASSWORD
 mk postgres-superuser POSTGRES_PASSWORD=POSTGRES_PASSWORD
 mk client-secrets     EHR_CLIENT_SECRET=EHR_CLIENT_SECRET WIKI_CLIENT_SECRET=WIKI_CLIENT_SECRET DASHBOARD_CLIENT_SECRET=DASHBOARD_CLIENT_SECRET
