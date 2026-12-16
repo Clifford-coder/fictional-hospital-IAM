@@ -108,9 +108,28 @@ Save button. The same change was found in the archive file
 `python3 scripts/audit_query.py signins ivy.it` lists a user's recent sign-in events, successes
 and failures, with the address each came from. Times are shown in UTC and local time.
 
+`python3 scripts/audit_query.py signins ivy.it.admin --realm master` does the same for an
+administrator of the identity system, whose account is in the master realm.
+
+`python3 scripts/audit_query.py admin-actions 1` lists the administrator events of the last day
+(or of the number of days given) in the hospital realm and the master realm, with the acting
+administrator's name, what was done and to which object. It is the daily skim of
+`docs/runbooks/routine-checks.md`, and the way to find the events an onboarding, an offboarding or an
+authenticator reset left, as the "What the audit log shows" steps of the onboarding and authenticator-reset runbooks do.
+
+`python3 scripts/audit_query.py breakglass` lists every sign-in, failed sign-in and sign-out of the
+sealed break-glass account and every administrator action taken under it, from the live pod log,
+the archive and the master-realm events that Keycloak stores. Reading the stored events needs the
+master-realm role `view-events` on the `iam-automation` client; without it the script says so and
+shows what the log holds. Nothing alerts on a use of the account: it is found by this command and
+by the daily check, which counts the account's sign-ins in the last 24 hours and fails while there
+are any (`docs/runbooks/break-glass.md`, section 3).
+
 An administrator's id resolves to a username only while the account exists. A named
 administrator who leaves is therefore disabled, not deleted, so that the events they caused still
-name them.
+name them. The offboarding runbook applies the same rule to every account: a disabled account is
+kept for 365 days, the period for which administrator events are kept, and named administrators
+and the break-glass account are never deleted.
 
 ## The five actions of Part 1
 
@@ -139,7 +158,13 @@ The matrices for the Kubernetes roles are in `docs/role-matrix.md`.
   A copy on the workstation is made by hand.
 - The archive is not encrypted and not signed. The SHA-256 beside each file detects a damaged
   copy, not a file replaced together with its hash.
-- Nothing alerts on a failed export, repeated failed sign-ins or a disabled administrator.
+- Nothing alerts on a failed export, repeated failed sign-ins, a disabled administrator or a use of
+  the break-glass account. `scripts/routine_checks.py` reports each when a person runs it, daily
+  (`docs/runbooks/routine-checks.md`); a day on which it is not run is a day not checked.
+- On a cluster that runs on a workstation, an hourly export that falls while the workstation is
+  asleep or Docker is stopped is skipped, not made up, once its one-hour start window has passed.
+  The logs of a pod that is replaced in the meantime are lost; the daily check reports the age of
+  the last export, and `bash scripts/audit_export_now.sh` runs one by hand.
 - There is no log database. A question that `scripts/audit_query.py` does not answer means
   reading the archived files.
 - Kubernetes API-server audit logging is not enabled, so changes to the cluster itself are not

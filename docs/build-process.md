@@ -3199,3 +3199,320 @@ the administrators' initial passwords and the break-glass credentials are in
   discovery through the database) with a single member, and the SCIM feature is on server-wide in
   26.8, with `scimApiEnabled` false in the hospital realm (checked by `apply_realm_settings.py`).
   Neither was switched off in this phase.
+
+## Part 2, Phase 7: Runbooks and the final role matrix
+
+### Goal
+
+Give the people who run the system day to day written procedures for the six jobs that decide
+whether the single identity provider does what the project claims: onboarding a new member of
+staff, offboarding one (and changing a role), resetting a lost authenticator, using the sealed
+break-glass account, reviewing access every quarter, and checking the system's health every day
+and week. Each procedure is performed once, exactly as written, on a fictional user on the
+cluster and timed, and every place where the performer had to improvise or the procedure was
+wrong is corrected in the text. The same phase completes `docs/role-matrix.md`. The runbooks are
+in `docs/runbooks/`; this section records how they were arrived at, the helper scripts that
+support them, and what the rehearsals showed.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date | 2026-12-15 |
+| Cluster | As at the end of Phase 6; no manifest and no image changed in this phase |
+| Keycloak | 26.8.2, image `hospital-iam-keycloak:0.8.1` |
+| Workstation | macOS, Python 3.9.6 (standard library only), kubectl with the context `kind-hospital-iam` |
+| Administrator used for every rehearsal | `ivy.it.admin`, a named administrator with TOTP |
+| Subjects of the rehearsals | `taylor.quinn` (Nursing) and `casey.morgan` (Nursing, then Medicine); both fictional, both left disabled with no group |
+| New scripts | `scripts/user_status.py`, `scripts/access_review.py`, `scripts/routine_checks.py`, `scripts/verify_phase7.sh` |
+| Changed scripts | `scripts/audit_query.py` (subcommands `breakglass` and `admin-actions`, option `--realm`), `scripts/admin_setup.py` (subcommands `rotate-break-glass` and `break-glass-code`; master-realm role `view-events` for the automation client) |
+| New documents | `docs/runbooks/onboarding.md`, `offboarding.md`, `mfa-reset.md`, `break-glass.md`, `access-review.md`, `routine-checks.md` |
+| Completed | `docs/role-matrix.md` |
+| New ignored path | `access-review/` (the quarterly export, which lists names and group membership) |
+
+The helper scripts and the console click paths were first tried against a Keycloak 26.8.2 outside
+the cluster, driven in a real browser, so that the runbooks describe the screens that exist. The
+measured results below are from the cluster.
+
+### Decisions
+
+**1. The console makes the changes; scripts only check them.** Creating, disabling, moving and
+resetting a user are done in the administration console by a named administrator. The administrator
+event then carries that person's name, which is the record an auditor needs ("who disabled
+this account"). The scripts that support the runbooks (`user_status.py`, `access_review.py`,
+`routine_checks.py`, `audit_query.py`) only read. The one exception is `admin_setup.py
+rotate-break-glass`, which changes a credential and is run by a named administrator who types their
+own password and authenticator code at a prompt (never from the environment). `user_status.py`
+takes the expected state as arguments (`--expect enabled,one-group,group=Nursing,role=nurse,...`)
+and exits non-zero on the first mismatch, so each runbook ends its change with a check that says
+what the system actually holds and not what the administrator meant.
+
+**2. Onboarding: one group, never a role, approved by the group's owner.** Access is by group
+membership only (as in `docs/role-matrix.md`), so a new account joins exactly one department group,
+chosen by the ticket and approved by the person who owns that group (Director of Nursing for
+Nursing, and so on, listed in the runbook). A role assigned directly to a user is reported by the
+quarterly review as a finding. The username is `firstname.lastname` with the email
+`username@example.org`; the temporary password comes from a generator in the runbook and is handed
+over by telephone to the number on the roster or in person, never in writing and never with the
+username. The realm already forces the authenticator enrolment and a password change at the first
+sign-in, so the runbook leaves **Required user actions** empty.
+
+**3. Disabling is not enough: four actions end access.** Disabling an account refuses every new
+sign-in at once but leaves the sessions that are already open. The offboarding runbook therefore
+disables the account, ends all of its Keycloak sessions, removes the group (so no role remains),
+and replaces the password with a random value nobody holds (so an account enabled by mistake does
+not accept the old password), in that order. The check is `user_status.py` with `disabled,no-groups,
+no-role,no-direct-roles,no-sessions,no-offline-sessions`, and the proof is a sign-in that Keycloak
+refuses with `user_disabled`. The password is replaced for a second reason: a refused sign-in with a
+wrong password is reported as `invalid_user_credentials`, not `user_disabled`, so the refusal can
+only be shown with a password the account still holds.
+
+**4. The window after an account is disabled is stated, with a lever for the urgent case.** The
+Phase 4 measurement is used as it stands: an application keeps its own session until the access
+token expires (5 minutes), so an application served the disabled user at 297 seconds and refused
+at 302; restarting the application removed access in 4 seconds. A scheduled departure accepts the
+window. An urgent one (dismissal for cause, a compromised account) adds
+`kubectl rollout restart deploy/sample-app`, which signs everyone out of the applications; other
+staff sign in again without typing anything because their Keycloak session is still open. Members
+of the Kubernetes group `iam-operators` may run it.
+
+**5. The retention of a disabled account is 365 days.** An administrator's or user's identifier in
+an audit record resolves to a name only while the account exists, and administrator events are
+kept for 365 days, so a disabled account is kept for the same period and deleted at the next
+quarterly review. Named administrators and the break-glass account are never deleted. A person who
+returns is given a new account. The number is a proposal, as the periods in `docs/audit-logging.md`
+are.
+
+**6. A role change is a group change in one sitting.** The old group is left and the new one
+joined together, the person's sessions are ended so that the next sign-in carries the new role, and
+the check is the same `user_status.py` call with the new group. An application keeps the roles it
+was given at sign-in until the token expires, so a move to a role with less access can still use the
+old access for up to 5 minutes; the runbook says so and points to the lever for the case where that
+matters.
+
+**7. The authenticator reset begins with a written identity check.** The reset is the one step
+that lets someone sign in without the second factor. The runbook therefore requires, before the
+account is touched, either an in-person check of the badge and a second photo identification, or a
+call-back to the telephone number on the human resources roster (never the number the request came
+from) with the manager's confirmation from their own account, written in the ticket. The reset
+itself deletes the user's `Otp` credential and ends their sessions (an open session survives the
+removal of the authenticator). If the phone was lost or stolen, the password is also replaced, so
+that whoever holds the phone cannot use a saved password. The user enrols a new authenticator at
+the next sign-in while the administrator is still on the line, because until then anyone who knows
+the password could enrol their own device.
+
+**8. The break-glass account is sealed, witnessed and rotated after every use.** It signs in to
+the master realm and has the administrator role; its password and authenticator secret are in one
+file on the IT Director's designated workstation (mode 600) with a sealed printed copy, and nowhere
+else. It may be used only when neither named administrator can sign in and a change cannot wait,
+with a ticket opened first, authorisation by the IT Director or the Compliance Officer, and a
+second person present. There is no alert. Use is found by the daily check, which counts the
+account's sign-ins in the last 24 hours and fails until a reason is recorded, and by `audit_query.py
+breakglass`, which lists every sign-in, failure and sign-out and every administrator action taken
+under the account from the live pod log, the archive and Keycloak's stored master-realm events.
+After a use, the credentials are rotated with `admin_setup.py rotate-break-glass`: it signs in as
+a named administrator, sets a new password, deletes the old authenticator, enrols a new one
+through the sign-in page (the same screens the account's own first sign-in shows), writes the new
+sealed file, ends the account's sessions and proves the new credentials with one console sign-in.
+`break-glass-code` prints the current six-digit code from the sealed file without printing the
+secret. Keeping password and secret in one file is a trade-off: the account is for the case where
+the usual phones are unavailable, and the cost is that whoever holds the file holds both factors.
+
+**9. When the identity system is down, there is no local login.** The three applications ask
+Keycloak for every sign-in and live on the token for 5 minutes, so an outage ends all access within 5
+minutes. A local password in each application would be three more passwords to manage and the
+single place to revoke access would be lost, so the runbook gives instead the order of recovery
+(look, restart or restore from `docs/backup-restore.md`), who decides to declare downtime (the IT
+Director and the clinical operations lead together, who move the wards to paper procedures), and
+what to check afterwards (a restored database can bring back an account disabled after the backup,
+so every offboarding since the backup is checked again).
+
+**10. The quarterly review is produced by a script and decided by people.** `access_review.py`
+reads every user, group, role, authenticator and last sign-in seen (within the 90 days of stored
+events) and, when given the human resources roster, compares names. It reports a disabled account
+still in a group, an enabled account in no group or in several, a role assigned directly, an
+account without an authenticator, an account with no sign-in in the stored events, an enabled
+account that is not on the roster and a roster name with no account; and, for the master realm,
+temporary administrators and administrators without an authenticator. Each department's owner then
+confirms the member list of their own group. The export (names and group membership) is written to a
+folder of mode 700 per run, git-ignored, kept six years in the ticket system as with other security
+records, and deleted from the workstation after the hand-over.
+
+**11. The routine checks are a script and a rota.** `routine_checks.py daily` reads the pods and workloads, the age of the last backup and of the last audit export, the failed sign-ins of the last 24 hours, use of the break-glass account and the administrator events by actor;
+`weekly` adds certificate expiry, volume use, the audit archive's projected size and the age of the
+last image scan. The thresholds are in the script's header and in `routine-checks.md`: a backup
+older than 36 hours fails (the nightly schedule plus a night's tolerance), an export older than 130 minutes fails (hourly plus a margin), certificates warn at 30 days and fail at 7, volumes warn at 70% and fail at 90%, and an image scan older than 7 days warns. The administrator on duty skims the administrator events daily; a
+second person who is not named in them reads a week of them; the access review reads a quarter.
+
+**12. The role matrix is completed from the test, not from memory.** The 78 cells (six roles by
+thirteen pages) are generated from the same table the sample applications enforce and
+`test_sso.py grid` tests, each with a one-line reason, and `verify_phase7.sh` compares every cell
+with that table. The matrix also lists who may do what in Keycloak and in Kubernetes, with the
+bootstrap administrator retired.
+
+### Process
+
+All commands run from the repository root with `. scripts/k8s_env.sh` sourced in each terminal.
+
+1. The automation client reads the master realm's events. `admin_setup.py create` grants the role
+   `view-events` on `master-realm` to a new installation. The installation of Phase 6 had been
+   created without it, and the bootstrap administrator that `create` needs was already deleted, so
+   the role was granted in the console (realm master, Clients, `iam-automation`, Service account
+   roles, Assign role, Client roles, `view-events`). `audit_query.py breakglass` then printed
+   `Stored master realm events for the account: N.`
+2. `bash scripts/verify_phase7.sh` checked the files and the scripts.
+3. Each runbook was performed on the cluster, with a ticket invented for it, in this order and
+   with a clock: onboarding (`taylor.quinn`, Nursing), scheduled offboarding (the same user),
+   role change (`casey.morgan`, Nursing to Medicine), authenticator reset (`casey.morgan`), urgent offboarding (`casey.morgan`, with an application session open, then the lever), break-glass (a sign-in, the daily check and `audit_query.py breakglass`, rotation, and an outage drill that scales Keycloak to zero and back), the access review (a roster of nine names, one finding resolved, further runs) and the daily and weekly checks.
+4. After each rehearsal the places that were improvised were corrected in the runbook, and the
+   record table at the foot of each runbook was filled in.
+
+### Issues encountered
+
+**The runbook did not say how to be in the right realm.** The first account was created in the
+master realm, where the **Join Groups** dialog is empty because that realm has no department groups.
+The console's realm name for the hospital is the display name `Hospital IAM (Fictional)`, not
+`hospital`. Every console procedure now begins with a check of that name and of `#/hospital/` in the
+address.
+
+**A naming example was read as the rule.** The naming table listed `taylor.quinn2` as the form for
+a duplicate, and the account was created with the numeral although `taylor.quinn` was free. The
+account was deleted and created again, and the table now says the numeral is used only when
+`user_status.py` finds the plain name taken.
+
+**The break-glass code had expired before it was used.** The runbook printed the code and then
+described the sign-in, so the 30-second code was stale by the time the password was typed. It is now
+printed last. The second sign-in also has to be in a browser session where no administrator is
+signed in: two private windows of one browser share a session.
+
+**The daily check failed during the outage it exists to report.** With Keycloak scaled to zero,
+`routine_checks.py daily` ended in a traceback (`RemoteDisconnected`) and, before that, reported
+`all pod(s) are Running and Ready`, because a Deployment with no replicas has no pod to be unready.
+The script now reports a dropped or refused connection as `the Keycloak checks stopped: Keycloak did
+not answer`, counts a pod that is shutting down as not ready (`terminating`), and checks that
+Keycloak, PostgreSQL, nginx and the sample application each have all their replicas ready. The drill
+was repeated: the check printed the terminating pod, `keycloak is scaled to zero` and the stopped
+Keycloak checks, and the system was ready again after 9 seconds.
+
+**The access review misread its input and could overwrite its own record.** A roster with a
+one-column header was read as if the header were an employee (`username on the roster, no
+account`); disabled accounts of people who had left were reported as not on the roster, which would
+teach reviewers to ignore the finding; and two runs on one day wrote to the same folder, although
+the runbook keeps the findings of both runs. The roster reader accepts a header with one or more
+columns, a plain list, a byte-order mark and Windows line endings; only enabled accounts are
+compared with the roster; each run writes a folder named by date and time.
+
+**The first backup check failed on the cluster.** `verify_phase7.sh` reported the newest backup as 3.0 days old. The `postgres-backup` CronJob showed `LAST SCHEDULE <none>` and no events, although the node container reported `Up 7 days` and the audit export CronJob had run. The schedule is 02:30 UTC (21:30 in New York) with a one-hour start window, and a run that is missed is not made up. The cause was not proved by a log; it is consistent with the workstation sleeping at 21:30 each night, since the cluster runs on it. `bash scripts/backup_now.sh` took a backup and the check passed, and the audit export, which the daily check also reported as late, was run by hand with `bash scripts/audit_export_now.sh`. The checks found it, which is what they are for.
+
+**The rotation's proof sign-in was refused when it followed the enrolment.** In testing outside the
+cluster, the sign-in that proves the new credentials used the same 30-second code step as the
+enrolment, and Keycloak refuses a code it has already seen. `rotate-break-glass` waits for the next
+step before it signs in.
+
+### Observations
+
+- *Time taken, as recorded in the runbooks.*
+
+  | Runbook | Subject | Elapsed |
+  |---|---|---|
+  | Onboarding | `taylor.quinn`, Nursing | 40 min 12 s overall, including two corrected mistakes; about 9 min from the account's creation to the final check |
+  | Offboarding, scheduled | `taylor.quinn` | 8 min 11 s from the first action: console steps 1 min 38 s, refused sign-in 3 min 29 s after disabling |
+  | Offboarding, role change | `casey.morgan` | 1 min 28 s |
+  | Offboarding, urgent | `casey.morgan` | 6 min 13 s; the application restart took 2 s and the open EHR page then asked for a sign-in |
+  | Authenticator reset | `casey.morgan` | 11 min 57 s, of which about 4 min was the identity check |
+  | Break-glass | account `break-glass` | 15 min 26 s from the first step to the end of the rotation; the console session lasted 28 s; the outage drill, repeated after the fix, took 9 s |
+  | Access review | nine roster names | 28 min from the first run to the console change (17:09 to 17:37), most of it reading and re-running after the script fixes |
+  | Routine checks | daily, weekly | 2 s and 4 s (the script's run time, not the reading of its output) |
+
+- *Onboarding left the records the runbook predicts.* `audit_query.py admin-actions 1` listed the creation of the user and the setting of the temporary password under `ivy.it.admin`, and, once the realm and the username were corrected, the `user_status.py` check of the runbook confirmed the account's group and role. A group chosen on the Add user form is part of the creation record on a Keycloak 26.8.2 outside the cluster and has no separate group-membership event; leaving and joining a group later are recorded as separate events.
+- *Offboarding ended in the state the runbook names.* `user_status.py` reported the account
+  disabled, in no group, with no hospital role, no direct role, 0 sessions and 0 offline sessions,
+  and the refused sign-in was recorded as `LOGIN_ERROR` with `error=user_disabled`. That a disabled
+  account keeps its open sessions until they are ended was observed on a Keycloak 26.8.2 outside the
+  cluster; on the cluster the sessions had been ended by the runbook before they were counted.
+- *The authenticator reset behaved as written.* After the credential was deleted and the sessions
+  ended, `user_status.py` showed `Authenticator NOT ENROLLED` and 0 sessions, the next sign-in asked
+  for a new authenticator (`UPDATE_TOTP`), and the password was unchanged.
+- *The break-glass record is complete.* The deliberate sign-in (16:43:59 local) and the sign-out
+  (16:44:27) were in Keycloak's stored master-realm events and in the live pod log, and
+  `audit_query.py breakglass` listed them. The daily check failed on the account's use, as designed: it counted 4 sign-ins in 24 hours (the drill of Phase 6, the deliberate use, the rotation's enrolment and the rotation's proof).
+  The rotation kept the account's id, wrote a new sealed file (mode 600), and `admin_setup.py status`
+  afterwards reported the two named administrators and the break-glass account each with a password
+  and an authenticator and no temporary administrator.
+- *The access review of the cluster.* The first run had 21 findings; after the reader and roster fixes 17; after `former.employee` (disabled) left Nursing, 16. Fifteen of those are demo accounts that were loaded by script and never signed in; the sixteenth is the roster name `ghost.person`, which has no account. The output files are written with mode 600 in a folder of mode 700.
+- *The weekly check on the cluster.* `hospital-ca` expires in 357 days and `hospital-tls` in 82
+  (renewal scheduled for 2027-02-06); PostgreSQL's data directory held 68.8 MiB of 5 GiB, the backup
+  volume 1.8 MiB (seven backups) of 2 GiB and the audit archive 309.2 KiB (four days) of 2 GiB; at
+  77.3 KiB a day the archive needs 165.3 MiB for 2190 days; the last image scan was 0.7 days old.
+- *The final role matrix agrees with the test.* Every one of its 78 cells is the same as the page
+  table in `scripts/test_sso.py`, which `test_sso.py grid` passed 20 of 20 against on the cluster
+  (Phase 6).
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Runbooks | Six files, each with a summary table and a rehearsal record; the offboarding runbook states the measured window (297 s served, 302 s refused) and the emergency lever; the break-glass runbook has use, detection, afterwards and the identity-system-down procedure; the authenticator reset puts the identity check first; every script the runbooks name exists |
+| Role matrix | All 78 cells present with a reason, each equal to the page table of the applications and the test; the operator matrix present with the bootstrap administrator retired |
+| Scripts | The five changed or new Python scripts compile; `.gitignore` lists `access-review/` |
+| Against the cluster | `user_status.py` reads a user and its expectations hold; `access_review.py` writes its four files with mode 600; `audit_query.py breakglass` reads the master realm's events; `routine_checks.py daily` runs and nothing but a break-glass sign-in fails |
+| The whole phase | `verify_phase7.sh` ended `0 failure(s), 7 warning(s)` before the rehearsal records were written, six of the warnings being the empty records |
+| Earlier phases | The Phase 6 results stand; no manifest or image changed |
+
+### State at the end of Part 2, Phase 7
+
+```
+hospital-iam/
+  scripts/
+    user_status.py          read-only state of one user, with --expect conditions
+    access_review.py        quarterly export and findings, read-only
+    routine_checks.py       daily and weekly checks, read-only
+    audit_query.py          also: breakglass, admin-actions, signins --realm
+    admin_setup.py          also: rotate-break-glass, break-glass-code
+    verify_phase7.sh        checks the runbooks, the role matrix and the scripts
+  docs/
+    role-matrix.md          final: 78-cell grid with reasons, operator matrix
+    runbooks/
+      onboarding.md  offboarding.md  mfa-reset.md
+      break-glass.md  access-review.md  routine-checks.md
+  access-review/            git-ignored: the quarterly exports
+```
+
+The runbooks, the checks and the role matrix are complete. The mapping of the design decisions to
+the access-control and audit requirements of a hospital is not done.
+
+### Limitations
+
+- *Nothing runs the checks and nothing alerts.* `routine_checks.py` is run by a person; a missed
+  day is a missed check. Break-glass use, a failed backup and a full volume are found only when the
+  check is run.
+- *A cluster that runs on a workstation skips what is scheduled while the workstation is off or
+  asleep.* A backup missed that way is found by the daily check and taken by hand. The start windows
+  of the two CronJobs are one hour and were not widened. A production node is always on.
+- *The rehearsals were performed by one person.* Every row of the record tables is `ivy.it.admin`.
+  The second person of the break-glass procedure, the manager's confirmation in the authenticator
+  reset and the department owners' confirmations in the access review were played on paper. The
+  identity check was written in the ticket and not performed on a real person.
+- *Three branches were not exercised.* The lost-or-stolen-phone variant of the authenticator reset
+  (which also replaces the password), the deletion of an account disabled for more than 365 days
+  (no account is that old), and a break-glass use for a real change. The sealed printed copy of the
+  break-glass credentials is a statement in the runbook that nothing verifies.
+- *Console wording belongs to Keycloak 26.8.* The click paths use the console's current labels
+  (`Logout all sessions`, `Set password`, `Leave`, and the dialog texts). A major console change
+  would make them stale, and the runbooks should be walked again after every Keycloak minor
+  upgrade (`docs/upgrade.md`).
+- *Some facts were observed outside the cluster.* That a disable leaves sessions open, and that
+  six wrong passwords lock an account on 26.8.2 (the sixth attempt is refused),
+  were measured on a Keycloak 26.8.2 outside the cluster. The lockout was not repeated on the
+  cluster.
+- *The roster comparison is by username.* A roster that lists people by another identifier needs
+  a column named `username`. The last sign-in is known only within the 90 days of stored events.
+- *`rotate-break-glass` reads Keycloak's sign-in page.* It enrols the new authenticator by posting
+  the page's own forms, so a changed theme or a new required step would stop it with a message that
+  says the password has already changed and the command can be run again. The new file is written
+  only after the enrolment succeeds.
+- *The thresholds, retention periods, approvers' titles and the procedure for declaring downtime
+  are choices for a fictional hospital,* not requirements; a hospital's own policy replaces them.
+- *The export of the access review holds names and group membership.* It is protected by file
+  modes and by being ignored by Git; encrypting it for the ticket and deleting the folder are steps
+  of the runbook that a person performs.

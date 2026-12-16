@@ -1003,3 +1003,165 @@ curl --http2 -s -o /dev/null -w '%{http_code} HTTP/%{http_version}\n' --cacert c
 | `pin_image.sh` reports that the tag does not exist | Check the repository name: nginx's unprivileged images are `nginx/nginx-unprivileged` from 1.30.7 and `nginxinc/nginx-unprivileged` before |
 | `sync_image_pins.py --check` reports a difference | `python3 scripts/sync_image_pins.py` writes the pinned references into `k8s/base` and `app/Dockerfile` |
 | `test_rbac.sh` reports `error` in place of yes or no | `kubectl` cannot reach the cluster, or the context `kind-hospital-iam` does not exist |
+
+## Checking runbooks, access review and routine checks (Part 2, Phase 7)
+
+These checks cover the six runbooks in `docs/runbooks/`, the final role matrix and the scripts the
+runbooks use (README section "Runbooks, access review and routine checks"). They need the cluster
+of the previous sections with the demo users loaded, the three hostnames in `/etc/hosts`,
+`cluster-ca.pem` in the repository root and `KC_AUTOMATION_CLIENT_SECRET` in `.env`. Every terminal
+needs the shortcut loaded first:
+
+```bash
+. scripts/k8s_env.sh
+```
+
+Every script in this section only reads. The runbooks themselves change the system and are
+performed by a named administrator; their rehearsal records are the evidence that they were run.
+
+### Everything at once
+
+```bash
+bash scripts/verify_phase7.sh
+```
+
+**Expect:** `[ OK ]` lines in the sections Runbooks, Role matrix, Scripts, Against the cluster (read-only)
+and Rehearsals, and a last line of `0 failure(s)`. A `[WARN]` line is not a failure. Two kinds
+are expected: a rehearsal record whose table has no filled row (the script counts the rows of every
+runbook's "Rehearsal record"), and the break-glass account's sign-ins in the last 24 hours when the
+runbook was rehearsed that day. The script checks that each runbook exists with its summary table and
+rehearsal record, that the offboarding runbook states the measured revocation window (297 and 302
+seconds) and the emergency lever, that the authenticator reset begins with an identity check, that
+every script a runbook names exists, that the 78 cells of the role matrix equal the table in
+`scripts/test_sso.py`, that the scripts compile, and that `access-review/` is git-ignored.
+
+### The helper scripts
+
+**A. A user's state, with expectations.**
+
+```bash
+python3 scripts/user_status.py no.group
+python3 scripts/user_status.py no.group --expect enabled,no-groups,no-role,no-sessions
+python3 scripts/user_status.py former.employee --expect disabled,no-sessions,no-offline-sessions
+echo "exit status $?"
+```
+
+**Expect:** the first call prints the account state, groups, roles and where each comes from, the
+authenticator, pending required actions, sessions and the last events. In the second and third,
+every condition is printed with `[ OK ]` and the exit status is 0. A condition that does not hold
+prints `[FAIL]` and the exit status is 1: for example `--expect enabled` on `former.employee`.
+`user_status.py` of a name that does not exist in the hospital realm says so and does not guess; the
+same name in the master realm needs `--realm master`.
+
+**B. The access review.**
+
+```bash
+python3 scripts/access_review.py
+ls -l access-review/
+```
+
+**Expect:** a count of users and groups, a list of findings, and `Files written to access-review/<date-time>/`
+with `users.csv`, `groups.csv`, `administrators.csv` and `findings.txt`. The folder is mode 700 and
+each file mode 600 (`ls -l access-review/*/`). Each run writes its own folder, so a second run on the
+same day does not replace the first. On the demo realm the findings are the demo accounts that have
+never signed in; each is a question for the reviewer.
+
+To test the roster comparison, make a file with one username per line, one of them a name that has
+no account:
+
+```bash
+printf 'username\nnina.nurse\nghost.person\n' > /tmp/roster-test.csv
+python3 scripts/access_review.py --roster /tmp/roster-test.csv --out /tmp/review-test
+rm -rf /tmp/roster-test.csv /tmp/review-test
+```
+
+**Expect:** `ghost.person` with `on the roster, no account` among the findings, and an enabled account that is
+not in the file reported as `not on the roster`. A disabled account of someone who left is not
+reported as missing from the roster.
+
+**C. Audit questions for the runbooks.**
+
+```bash
+python3 scripts/audit_query.py admin-actions 1
+python3 scripts/audit_query.py signins no.group
+python3 scripts/audit_query.py signins ivy.it.admin --realm master
+python3 scripts/audit_query.py breakglass
+```
+
+**Expect:** the administrator events of the last day with the acting administrator's name; the
+sign-in events of the user; the same for an administrator in the master realm; and every sign-in,
+failure and sign-out of the break-glass account, with the line `Stored master realm events for the account: N.`
+The last needs the master-realm role `view-events` on the `iam-automation` client; without it the
+script says which role is missing and shows what the pod log holds.
+
+**D. The daily and weekly checks.**
+
+```bash
+python3 scripts/routine_checks.py daily
+python3 scripts/routine_checks.py weekly
+```
+
+**Expect:** a line for the pods, the four workloads, the age of the last backup, the age of the last
+audit export, and the Keycloak checks (failed sign-ins, break-glass use, administrator actions),
+each `[ OK ]`, `[WARN]`, `[FAIL]` or `[info]`; the weekly run adds the certificates, volume use,
+the archive's projected size and the age of the last scan. On a healthy cluster everything is
+`[ OK ]` except that the break-glass account is reported as `[FAIL]` while its sign-ins in the last
+24 hours are counted: that is the check working. The exit status is 1 if any line is `[FAIL]`. The
+daily run took 2 seconds and the weekly run 4 seconds on the cluster.
+
+**E. The checks report an outage.** This drill takes Keycloak down for about a minute and
+brings it back. Run it when nobody is using the system.
+
+```bash
+k -n hospital-iam scale deploy/keycloak --replicas=0
+python3 scripts/routine_checks.py daily
+k -n hospital-iam scale deploy/keycloak --replicas=1
+k -n hospital-iam rollout status deploy/keycloak --timeout=300s
+python3 scripts/routine_checks.py daily
+```
+
+**Expect:** while Keycloak is stopped, the first run prints `keycloak is scaled to zero` (or a pod
+`terminating` while it shuts down) and `the Keycloak checks stopped: Keycloak did not answer`, with
+a pointer to `docs/runbooks/break-glass.md` section 5, and does not end in a traceback. After the
+rollout the second run shows the pods and workloads `[ OK ]` again.
+
+**F. The break-glass code and rotation.** These two change the sealed credential of the account and
+are run only as the break-glass runbook's rehearsal, by a named administrator.
+
+```bash
+python3 scripts/admin_setup.py break-glass-code
+python3 scripts/admin_setup.py status
+```
+
+**Expect:** a six-digit code and the seconds it remains valid (the secret is never printed), and a
+status that lists the two named administrators and the break-glass account each with a password and
+an authenticator and no temporary administrator. `rotate-break-glass` asks for the named
+administrator's password and code at a prompt, replaces the account's password and authenticator,
+writes a new sealed file and proves the new credentials with one sign-in; its steps and the record
+are in `docs/runbooks/break-glass.md` section 4.
+
+### The role matrix
+
+**G. Every cell of the role matrix is the tested behaviour.**
+
+```bash
+python3 scripts/test_sso.py grid
+```
+
+**Expect:** `20 passed, 0 failed.` The matrix in `docs/role-matrix.md` lists 78 cells (six roles
+against thirteen pages: 28 allowed, 50 denied) and `verify_phase7.sh` compares each cell with the page
+table that this test enforces.
+
+### Troubleshooting runbooks, access review and routine checks
+
+| Symptom | Cause and fix |
+|---|---|
+| `routine_checks.py daily` fails `the last successful backup is ... old` | The nightly backup did not run. On a cluster that runs on a workstation this happens when the workstation is asleep or Docker is stopped at the scheduled time (02:30 UTC); the run is not made up. `bash scripts/backup_now.sh` takes one now |
+| `routine_checks.py daily` fails on the audit export | The hourly export missed its window for the same reason. `bash scripts/audit_export_now.sh` runs it now |
+| `routine_checks.py` fails `the break-glass account was used or tried` | The account signed in during the last 24 hours. If nobody was meant to use it, treat it as an incident (`docs/runbooks/break-glass.md`, section 3); after a recorded use, rotate the credentials. The line clears when the sign-ins are older than 24 hours |
+| `user_status.py` says `No user named ... in realm hospital` | The name is wrong, or the account was created in another realm. In the console, the realm name must read `Hospital IAM (Fictional)` and the address must contain `#/hospital/` |
+| A new account's Join Groups dialog is empty | The account is being created in the master realm, which has no department groups. Switch the realm to `Hospital IAM (Fictional)` |
+| `access_review.py` reports `username on the roster, no account` for the header line | The roster has a header without a column named `username`; name the column `username`, or use a plain list with one name per line |
+| `audit_query.py breakglass` says a role is missing | Grant `view-events` on the master realm to the `iam-automation` service account in the console (realm master, Clients, `iam-automation`, Service account roles) |
+| `admin_setup.py rotate-break-glass` stops with `The password has already changed` | The sign-in page or the enrolment page did not behave as the script expects, or Keycloak did not answer. The new password was not saved anywhere, so run `rotate-break-glass` again (not `drill-break-glass`), signing in again as the named administrator |
+| `verify_phase7.sh` warns that a rehearsal record is empty | The table at the foot of that runbook has no completed row; it is filled in when the runbook is rehearsed |

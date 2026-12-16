@@ -290,6 +290,9 @@ The backup file name carries only the time, so match it with the change record.
    time of the upgrade, the `time` figure from step 6 and the results of step 8.
 5. Delete the old images from Docker and the node only when no rollback to them is
    conceivable (that is, after the next upgrade has been verified).
+6. Walk the console steps of the runbooks in `docs/runbooks/` again on a test account, because
+   they use the console's own wording (`Logout all sessions`, `Set password`, `Leave`), which a
+   Keycloak minor release can change, and record any correction in the runbook.
 
 ## 9. Release-note review for this system
 

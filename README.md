@@ -34,9 +34,13 @@ roles.
   administrator accounts with MFA in place of the bootstrap administrator, Kubernetes
   roles for viewing and operating the system, and a scan of every image
   (`docs/audit-logging.md`, `docs/image-security.md`, `docs/role-matrix.md`)
-- Documentation still to come: onboarding and offboarding runbooks, and a
-  mapping of design decisions (MFA, audit logging, RBAC) to HIPAA-style
-  access-control and audit requirements
+- Six runbooks for the people who run the system (onboarding, offboarding and role
+  change, authenticator reset, the sealed break-glass account, the quarterly access review,
+  and daily and weekly checks), each rehearsed on the cluster and timed, with the scripts that
+  support them, and the completed role/permission matrix (`docs/runbooks/` and
+  `docs/role-matrix.md`)
+- Documentation still to come: a mapping of design decisions (MFA, audit logging, RBAC) to
+  HIPAA-style access-control and audit requirements
 
 ## Status
 
@@ -50,7 +54,8 @@ roles.
 | Part 2, Phase 4: sample application and nginx TLS proxy in the cluster, network policies, single sign-on and isolation tests, revocation window measured | Complete |
 | Part 2, Phase 5: encrypted nightly backups, restore drill, Keycloak patch and minor upgrades with rollback (now on 26.8.2) | Complete |
 | Part 2, Phase 6: JSON audit logs and hourly export, retention, named administrators with TOTP and the bootstrap administrator retired, Kubernetes viewer and operator roles, password blocklist, image scan and fixes | Complete |
-| Part 2, later phases: runbooks, requirements mapping | Not started |
+| Part 2, Phase 7: runbooks for onboarding, offboarding, authenticator reset, break-glass, access review and routine checks, each rehearsed on the cluster; the helper scripts; the final role matrix | Complete |
+| Part 2, later phases: requirements mapping | Not started |
 
 The Part 1 quick start below builds Part 1 as tagged (`git checkout part1-complete`).
 The current images are run as described under "Running the Phase 1 images", and the
@@ -60,7 +65,8 @@ and the sample application, the proxy and the network policies as described unde
 "Deploying the application, proxy and network policies", backup, restore and
 the Keycloak upgrade as described under "Backup, restore and upgrade", and the audit logging,
 administrator accounts, Kubernetes roles and image scan as described under "Audit logging and
-hardening". Part 2
+hardening", and the runbooks, the access review and the routine checks as described under
+"Runbooks, access review and routine checks". Part 2
 changes are recorded in `docs/build-process.md` under "Part 2: Kubernetes
 deployment".
 
@@ -150,14 +156,18 @@ hospital-iam/
                    audit_export_now.sh, audit_fetch.sh, audit_query.py,
                    test_audit.py, check_logs_clean.sh, test_rbac.sh,
                    pin_image.sh, sync_image_pins.py, scan_images.sh,
-                   trivy_where.py, build_app_image.sh, verify_phase6.sh
+                   trivy_where.py, build_app_image.sh, verify_phase6.sh,
+                   user_status.py, access_review.py, routine_checks.py,
+                   verify_phase7.sh
   backups/         git-ignored: encrypted backup copies and the drill's state file
   audit-archive/   git-ignored: copies of the exported logs
+  access-review/   git-ignored: the quarterly access review exports (names and group membership)
   reports/trivy/   the image scan summaries (the per-image JSON reports are git-ignored)
   docs/            build-process.md, role-matrix.md, testing-guide.md,
                    backup-restore.md, upgrade.md, audit-logging.md,
                    image-security.md,
-                   runbooks/ (empty until later phases)
+                   runbooks/ (onboarding.md, offboarding.md, mfa-reset.md,
+                   break-glass.md, access-review.md, routine-checks.md)
   .env.example     variable names only, no values; real .env is git-ignored
   README.md
 ```
@@ -688,6 +698,74 @@ policy. `docs/role-matrix.md` also holds the matrix for the Kubernetes roles and
 administrator accounts. `docs/build-process.md` (Part 2, Phase 6) gives the reasoning and the
 measured results, and `docs/testing-guide.md` lists what each script covers.
 
+## Runbooks, access review and routine checks (Phase 7, branch `part2`)
+
+Prerequisites: the cluster of the previous sections, running and verified with
+`scripts/verify_phase6.sh`, the demo users loaded, and `KC_AUTOMATION_CLIENT_SECRET` in `.env`.
+Run every command from the repository root, with `. scripts/k8s_env.sh` loaded in each terminal.
+This phase adds no workload to the cluster; it adds procedures, and the scripts those procedures
+use. The scripts only read, except `admin_setup.py rotate-break-glass`, which changes the break-glass
+account's credentials.
+
+| Runbook | When it is used | Main steps |
+|---|---|---|
+| `docs/runbooks/onboarding.md` | A new member of staff needs access | Ticket and approval by the group's owner, create the account in the hospital realm, join one department group, check with `user_status.py`, hand over a temporary password, first sign-in (authenticator, new password), check access, find the events in the audit log |
+| `docs/runbooks/offboarding.md` | Someone leaves, or changes department | Disable, end all sessions, leave the group, replace the password, check, show that sign-in is refused; the urgent path restarts the applications; a role change is a group change; a disabled account is kept 365 days |
+| `docs/runbooks/mfa-reset.md` | A user lost or replaced their authenticator device | A written identity check first, delete the authenticator, end sessions, check, the user enrols a new one |
+| `docs/runbooks/break-glass.md` | Neither named administrator can sign in and a change cannot wait; the identity system is down | Authorised use with a witness, detection, rotation of the credentials afterwards, the order of recovery when Keycloak is down |
+| `docs/runbooks/access-review.md` | Every quarter | `access_review.py` export, a decision on each finding, department owners confirm their groups, administrators reviewed, hand-over |
+| `docs/runbooks/routine-checks.md` | Every working day, and on Mondays | `routine_checks.py daily` and `weekly`, and the audit-log review |
+
+Each runbook ends with a rehearsal record: who performed it, when, how long it took, and what was
+corrected afterwards.
+
+**1. Check the runbooks, the role matrix and the scripts.**
+
+```bash
+bash scripts/verify_phase7.sh
+```
+
+**2. Read one user's state, with expectations.** The runbooks end each change with this call.
+
+```bash
+python3 scripts/user_status.py no.group --expect enabled,no-groups,no-role
+```
+
+**3. Ask the audit questions the runbooks use.**
+
+```bash
+python3 scripts/audit_query.py admin-actions 1
+python3 scripts/audit_query.py signins ivy.it.admin --realm master
+python3 scripts/audit_query.py breakglass
+```
+
+**4. Run the access review and the daily and weekly checks.**
+
+```bash
+python3 scripts/access_review.py
+python3 scripts/routine_checks.py daily
+python3 scripts/routine_checks.py weekly
+```
+
+The review writes `users.csv`, `groups.csv`, `administrators.csv` and `findings.txt` to a folder
+named by date and time under `access-review/` (mode 700, files mode 600, git-ignored), and accepts
+`--roster FILE` to compare the accounts with a list of employees. The daily check reports the pods
+and workloads, the age of the last backup and of the last audit export, failed sign-ins, any use
+of the break-glass account, and the administrator events by actor; the weekly check adds
+certificate expiry, volume use, the projected size of the audit archive and the age of the last
+image scan. Nothing runs these on a schedule; a person runs them.
+
+The cluster runs on a workstation. When the workstation is asleep or Docker is stopped at 02:30 UTC
+(the backup) or at minute 7 of an hour (the audit export), that run does not happen and is not made
+up; the daily check reports the age of the newest backup and export, and `bash scripts/backup_now.sh`
+and `bash scripts/audit_export_now.sh` take them by hand (`docs/backup-restore.md`, section 2).
+
+`docs/role-matrix.md` is complete: the access of each of the six roles to each of the thirteen pages
+(78 cells, each with its reason, 28 allowed and 50 denied), the matrix for operating the platform,
+and the Kubernetes roles. `docs/build-process.md` (Part 2, Phase 7) gives the decisions, the measured
+times of each rehearsal and the defects the rehearsals found, and `docs/testing-guide.md` lists
+what each script covers.
+
 ## Part 2 workstation checks
 
 Two scripts check the workstation and the realm. Both are run from the repository root.
@@ -715,10 +793,12 @@ If the sign-in is refused, the script prints Keycloak's reason.
 The cluster has its own checks, `bash scripts/verify_phase2.sh` for the foundation,
 `bash scripts/verify_phase3.sh` for PostgreSQL and Keycloak, `bash scripts/verify_phase4.sh`
 for the application, the proxy and the network policies, and `bash scripts/verify_phase5.sh`
-for the backups and the Keycloak version, and `bash scripts/verify_phase6.sh` for the audit logging,
-the administrator accounts, the Kubernetes roles and the image scan, described under "Building the
+for the backups and the Keycloak version, `bash scripts/verify_phase6.sh` for the audit logging,
+the administrator accounts, the Kubernetes roles and the image scan, and `bash scripts/verify_phase7.sh`
+for the runbooks, the role matrix and the scripts the runbooks use, described under "Building the
 cluster foundation", "Deploying PostgreSQL and Keycloak", "Deploying the application, proxy and
-network policies", "Backup, restore and upgrade" and "Audit logging and hardening".
+network policies", "Backup, restore and upgrade", "Audit logging and hardening" and "Runbooks, access
+review and routine checks".
 
 ## Testing
 
@@ -726,8 +806,8 @@ network policies", "Backup, restore and upgrade" and "Audit logging and hardenin
 run in "Running the Phase 1 images": the accounts to use, what to look at in the admin
 console, and ten short tests with expected results. It ends with sections on checking the
 cluster foundation, the PostgreSQL and Keycloak deployment, the application, proxy and
-network policies, the backups, the restore drill and the Keycloak upgrade, and the audit
-logging and hardening.
+network policies, the backups, the restore drill and the Keycloak upgrade, the audit
+logging and hardening, and the runbooks, access review and routine checks.
 
 ## Hospital realm
 
@@ -781,6 +861,7 @@ applications enforce it, is in `docs/role-matrix.md`.
 | Offline tokens | `offline_access` is removed from the three applications and from the realm's default scopes, so no token outlives the session limits |
 | Kubernetes roles | A read-only `iam-viewer` and a `iam-operator` that may also restart workloads and run Jobs, neither able to read Secrets or open a shell in a pod; proven by 49 `kubectl auth can-i` checks (`docs/role-matrix.md`) |
 | Image scanning | Trivy 0.69.3 (pinned by digest) scans all five images; fixable findings in what the repository controls were fixed and the rest are recorded with reasons (`docs/image-security.md`) |
+| Operations | Six runbooks for onboarding, offboarding and role change, authenticator reset, the break-glass account, the quarterly access review and daily and weekly checks, each performed on the cluster and timed (`docs/runbooks/`); `scripts/user_status.py`, `access_review.py` and `routine_checks.py` read the state and report what needs a decision |
 | Revocation | Disabling an account stops new sign-ins at once; an application session already open lasts up to the 5-minute token lifespan (measured at 302 seconds) unless the application is restarted (measured at 4 seconds) |
 
 Details and reasoning are in `docs/build-process.md`.
