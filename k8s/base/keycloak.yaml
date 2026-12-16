@@ -36,6 +36,33 @@ spec:
         runAsUser: 1000
         seccompProfile:
           type: RuntimeDefault
+      # Keycloak exits when its first database connection is refused, so on a first start, when
+      # every pod is created together and PostgreSQL is still initializing, it would crash once
+      # and be restarted. This step waits until PostgreSQL accepts connections, so Keycloak
+      # starts once. It uses the image PostgreSQL runs from (already on the node) and needs no
+      # password: pg_isready only asks whether the server is accepting connections. It is given
+      # -U postgres because the pod runs as a user ID that has no name in this image, and
+      # without a user name pg_isready cannot form its request at all.
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:17.12@sha256:87c8b42f423b45d5247e6aa8fdb2e7762fec164c68a50fe3eb07e7bfcaf4dbcf
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - until pg_isready -h postgres -p 5432 -U postgres -q; do echo "waiting for postgres"; sleep 2; done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
       containers:
         - name: keycloak
           image: hospital-iam-keycloak:0.8.1
