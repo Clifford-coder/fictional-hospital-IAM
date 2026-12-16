@@ -1156,8 +1156,8 @@ table that this test enforces.
 
 | Symptom | Cause and fix |
 |---|---|
-| `routine_checks.py daily` fails `the last successful backup is ... old` | The nightly backup did not run. On a cluster that runs on a workstation this happens when the workstation is asleep or Docker is stopped at the scheduled time (02:30 UTC); the run is not made up. `bash scripts/backup_now.sh` takes one now |
-| `routine_checks.py daily` fails on the audit export | The hourly export missed its window for the same reason. `bash scripts/audit_export_now.sh` runs it now |
+| `routine_checks.py daily` fails `the last successful backup is ... old` | The nightly backup did not run. On a cluster that runs on a workstation this happens when the workstation is asleep or Docker is stopped at the scheduled time (02:30 UTC) and stays so for more than the 12-hour start window; the run is then not made up. `bash scripts/backup_now.sh` takes one now |
+| `routine_checks.py daily` fails on the audit export | The hourly export missed its 3-hour window for the same reason. `bash scripts/audit_export_now.sh` runs it now |
 | `routine_checks.py` fails `the break-glass account was used or tried` | The account signed in during the last 24 hours. If nobody was meant to use it, treat it as an incident (`docs/runbooks/break-glass.md`, section 3); after a recorded use, rotate the credentials. The line clears when the sign-ins are older than 24 hours |
 | `user_status.py` says `No user named ... in realm hospital` | The name is wrong, or the account was created in another realm. In the console, the realm name must read `Hospital IAM (Fictional)` and the address must contain `#/hospital/` |
 | A new account's Join Groups dialog is empty | The account is being created in the master realm, which has no department groups. Switch the realm to `Hospital IAM (Fictional)` |

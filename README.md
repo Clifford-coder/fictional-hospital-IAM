@@ -756,9 +756,9 @@ certificate expiry, volume use, the projected size of the audit archive and the 
 image scan. Nothing runs these on a schedule; a person runs them.
 
 The cluster runs on a workstation. When the workstation is asleep or Docker is stopped at 02:30 UTC
-(the backup) or at minute 7 of an hour (the audit export), that run does not happen and is not made
-up; the daily check reports the age of the newest backup and export, and `bash scripts/backup_now.sh`
-and `bash scripts/audit_export_now.sh` take them by hand (`docs/backup-restore.md`, section 2).
+(the backup) or at minute 7 of an hour (the audit export), the run still happens on waking if that is
+within 12 hours (backup) or 3 hours (export) of its time, and is skipped after that. The daily check reports the age of the newest backup and export, and
+`bash scripts/backup_now.sh` and `bash scripts/audit_export_now.sh` take them by hand (`docs/backup-restore.md`, section 2).
 
 `docs/role-matrix.md` is complete: the access of each of the six roles to each of the thirteen pages
 (78 cells, each with its reason, 28 allowed and 50 denied), the matrix for operating the platform,

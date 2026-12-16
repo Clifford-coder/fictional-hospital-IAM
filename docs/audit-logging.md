@@ -162,7 +162,9 @@ The matrices for the Kubernetes roles are in `docs/role-matrix.md`.
   the break-glass account. `scripts/routine_checks.py` reports each when a person runs it, daily
   (`docs/runbooks/routine-checks.md`); a day on which it is not run is a day not checked.
 - On a cluster that runs on a workstation, an hourly export that falls while the workstation is
-  asleep or Docker is stopped is skipped, not made up, once its one-hour start window has passed.
+  asleep or Docker is stopped runs on waking if that is within three hours (`startingDeadlineSeconds:
+  10800`; several missed runs become one), and is skipped after that. The window was not tested by
+  putting the workstation to sleep.
   The logs of a pod that is replaced in the meantime are lost; the daily check reports the age of
   the last export, and `bash scripts/audit_export_now.sh` runs one by hand.
 - There is no log database. A question that `scripts/audit_query.py` does not answer means

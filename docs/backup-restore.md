@@ -33,7 +33,7 @@ section 9.
 |---|---|
 | What | A `pg_dump` of the `keycloak` database in custom format, without owners (`--no-owner`) |
 | Taken by | CronJob `postgres-backup`, namespace `hospital-iam` |
-| Schedule | Every day at 02:30 UTC (21:30 in New York in winter). A run that could not start on time still starts within an hour; after that the run is skipped and not made up; two runs never overlap |
+| Schedule | Every day at 02:30 UTC (21:30 in New York in winter). A run that could not start on time (the cluster was off or its workstation asleep) still starts if the cluster is back within 12 hours (`startingDeadlineSeconds: 43200`); after that the run is skipped and not made up; two runs never overlap |
 | Image | The PostgreSQL image the server runs (`POSTGRES_IMAGE` in `versions.env`, pinned by digest), so `pg_dump` always has the server's major version (17) |
 | Database login | Keycloak's own database role (Secret `keycloak-db`). It needs no superuser rights to read the database |
 | Check before it is kept | The archive must be readable by `pg_restore --list` and must contain data for the tables `user_entity`, `credential` and `realm`; otherwise the Job fails and nothing is kept |
@@ -333,7 +333,7 @@ How to read these figures:
 |---|---|
 | `backup_now.sh` ends with `The backup FAILED` | Read the log it prints and `k -n hospital-iam describe job/<name>`. The Job's own messages say which step failed: `no usable public key` (Secret `backup-gpg-public` missing or wrong), `the dump has no data for table ...` (the database is empty or damaged), or an error from `pg_dump` (the database is not reachable: `k -n hospital-iam get pods`, `k -n hospital-iam get networkpolicy`) |
 | The nightly Job failed and nobody noticed | `k -n hospital-iam get jobs` shows the last three failed Jobs. Nothing alerts on a failed backup; `verify_phase5.sh` reports the age of the newest backup, warns when it is more than 36 hours old and fails when there is none, and `python3 scripts/routine_checks.py daily` fails when the newest backup is more than 36 hours old or a Job failed after the last success (`docs/runbooks/routine-checks.md`) |
-| No Job ran at all: `k -n hospital-iam get cronjob postgres-backup` shows `LAST SCHEDULE` as `<none>` or an old time, and there is no failed Job | The cluster was not running at 02:30 UTC. A cluster on a workstation does not run while the workstation is asleep or Docker is stopped, and a run missed for more than the one-hour start window is skipped. This was seen in Phase 7: the newest backup was 3.0 days old while the node container reported `Up 7 days`. Take a backup now with `bash scripts/backup_now.sh`, and keep the workstation awake at 21:30 New York time or accept a recovery point of more than a day |
+| No Job ran at all: `k -n hospital-iam get cronjob postgres-backup` shows `LAST SCHEDULE` as `<none>` or an old time, and there is no failed Job | The cluster was not running at 02:30 UTC. A cluster on a workstation does not run while the workstation is asleep or Docker is stopped, and a run missed for more than the 12-hour start window is skipped. This was seen in Phase 7, when the window was one hour: the newest backup was 3.0 days old while the node container reported `Up 7 days`. Take a backup now with `bash scripts/backup_now.sh`, and keep the workstation awake at 21:30 New York time or accept a recovery point of more than a day |
 | `Decryption failed (wrong key for this file, or the file is damaged)` | The private key is not the one the file was encrypted to, for example after `--force`. Point `BACKUP_KEY_DIR` at the folder holding the old key, or use `backup-private.key.<stamp>` from the renamed pair |
 | `The SHA-256 of ... does not match` | The file is damaged or incomplete. Fetch it again; if it is still wrong, use the previous backup |
 | `pg_restore failed. The database is empty and Keycloak is stopped.` | The restore is one transaction, so nothing partial exists. Read the error above the message, fix the cause and run the script again with the same file |
@@ -359,9 +359,11 @@ How to read these figures:
   `python3 scripts/routine_checks.py daily` of `docs/runbooks/routine-checks.md`, which a person
   runs; no scheduler runs it).
 - *A cluster on a workstation misses backups while the workstation is off.* The schedule is
-  02:30 UTC with a one-hour start window, and a missed run is not made up. In Phase 7 the CronJob had
-  not fired for three days. The start window was not widened; a node that is always on does not
-  have the problem.
+  02:30 UTC, and a run missed for longer than the start window is not made up. In Phase 7 the
+  window was one hour and the CronJob had not fired for three days; it was then widened to 12 hours,
+  so a workstation that wakes by 14:30 UTC (09:30 in New York in winter) takes the missed backup on
+  waking. A workstation that stays off past that still skips the night. The wider window was not
+  tested by putting the workstation to sleep. A node that is always on does not have the problem.
 - *The backup uses Keycloak's database role,* which can also write to the database. A role
   limited to reading was not created.
 - *Rehearsed on a small database,* and the whole-cluster case was not rehearsed.

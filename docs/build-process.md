@@ -2364,7 +2364,7 @@ backup script and the CronJob. The Job uses `POSTGRES_IMAGE` (the same tag and d
 server), so `pg_dump` always has the server's major version; `scripts/verify_phase5.sh` fails
 if the two differ. The schedule is `30 2 * * *` in `Etc/UTC`, with `concurrencyPolicy:
 Forbid` (two backups never run at once), `startingDeadlineSeconds: 3600` (a run missed
-because the cluster was off still happens within the hour), `backoffLimit: 1` and
+because the cluster was off still happens within the hour; raised to 43200 in Phase 7), `backoffLimit: 1` and
 `activeDeadlineSeconds: 900`. The last three successful and the last three failed Jobs are
 kept. A manual backup is the same Job created from the CronJob
 (`kubectl create job --from=cronjob/postgres-backup`, wrapped by `scripts/backup_now.sh`), so
@@ -3402,7 +3402,7 @@ the runbook keeps the findings of both runs. The roster reader accepts a header 
 columns, a plain list, a byte-order mark and Windows line endings; only enabled accounts are
 compared with the roster; each run writes a folder named by date and time.
 
-**The first backup check failed on the cluster.** `verify_phase7.sh` reported the newest backup as 3.0 days old. The `postgres-backup` CronJob showed `LAST SCHEDULE <none>` and no events, although the node container reported `Up 7 days` and the audit export CronJob had run. The schedule is 02:30 UTC (21:30 in New York) with a one-hour start window, and a run that is missed is not made up. The cause was not proved by a log; it is consistent with the workstation sleeping at 21:30 each night, since the cluster runs on it. `bash scripts/backup_now.sh` took a backup and the check passed, and the audit export, which the daily check also reported as late, was run by hand with `bash scripts/audit_export_now.sh`. The checks found it, which is what they are for.
+**The first backup check failed on the cluster.** `verify_phase7.sh` reported the newest backup as 3.0 days old. The `postgres-backup` CronJob showed `LAST SCHEDULE <none>` and no events, although the node container reported `Up 7 days` and the audit export CronJob had run. The schedule is 02:30 UTC (21:30 in New York) with a one-hour start window (`startingDeadlineSeconds: 3600`), and a run that is missed is not made up. The cause was not proved by a log; it is consistent with the workstation sleeping at 21:30 each night, since the cluster runs on it. `bash scripts/backup_now.sh` took a backup and the check passed, and the audit export, which the daily check also reported as late, was run by hand with `bash scripts/audit_export_now.sh`. The checks found it, which is what they are for.
 
 **The rotation's proof sign-in was refused when it followed the enrolment.** In testing outside the
 cluster, the sign-in that proves the new credentials used the same 30-second code step as the
@@ -3487,8 +3487,13 @@ the access-control and audit requirements of a hospital is not done.
   day is a missed check. Break-glass use, a failed backup and a full volume are found only when the
   check is run.
 - *A cluster that runs on a workstation skips what is scheduled while the workstation is off or
-  asleep.* A backup missed that way is found by the daily check and taken by hand. The start windows
-  of the two CronJobs are one hour and were not widened. A production node is always on.
+  asleep, beyond the start window.* After the first backup check failed, the start windows were
+  widened from one hour to 12 hours for `postgres-backup` and to 3 hours for `audit-export`
+  (`startingDeadlineSeconds` 43200 and 10800), so a workstation that wakes within the window runs
+  the missed Job on waking, and several missed hourly exports become one. Beyond the window the run
+  is still skipped, and the daily check finds it and `backup_now.sh` or `audit_export_now.sh` takes
+  it by hand. The wider windows were applied and read back from the cluster, but not tested by
+  putting the workstation to sleep. A production node is always on.
 - *The rehearsals were performed by one person.* Every row of the record tables is `ivy.it.admin`.
   The second person of the break-glass procedure, the manager's confirmation in the authenticator
   reset and the department owners' confirmations in the access review were played on paper. The
