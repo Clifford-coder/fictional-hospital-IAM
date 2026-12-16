@@ -23,7 +23,7 @@ if ! kubectl config get-contexts -o name 2>/dev/null | grep -qx "$CTX"; then ech
 echo "== Manifests and pinned images"
 mi=$(grep -E '^[[:space:]]+image:' k8s/base/postgres.yaml | awk '{print $2}')
 if [ "$mi" = "$POSTGRES_IMAGE" ]; then ok "postgres.yaml uses POSTGRES_IMAGE from versions.env (pinned by digest)"; else fail "postgres.yaml image '$mi' differs from POSTGRES_IMAGE '$POSTGRES_IMAGE'"; fi
-mk=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}')
+mk=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}' | grep -v '^postgres:')
 if [ -n "${KEYCLOAK_LOCAL_IMAGE:-}" ] && [ "$mk" = "$KEYCLOAK_LOCAL_IMAGE" ]; then ok "keycloak.yaml uses KEYCLOAK_LOCAL_IMAGE from versions.env ($mk)"; else fail "keycloak.yaml image '$mk' differs from KEYCLOAK_LOCAL_IMAGE '${KEYCLOAK_LOCAL_IMAGE:-unset}'"; fi
 warnings=$(kc apply --dry-run=server -f k8s/base/postgres.yaml -f k8s/base/keycloak.yaml 2>&1 | grep -c 'would violate')
 if [ "$warnings" = "0" ]; then ok "both workloads meet the 'restricted' Pod Security level (no admission warnings)"; else fail "the API server warns that a workload misses the 'restricted' level"; fi

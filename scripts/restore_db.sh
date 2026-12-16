@@ -43,7 +43,7 @@ say() { printf '[%s] %s\n' "$(stamp)" "$1"; }
 sha256_local() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'; else sha256sum "$1" | awk '{print $1}'; fi; }
 
 # The image Keycloak will run afterwards is the one in the repository; say so, and compare it.
-manifest_image=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}')
+manifest_image=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}' | grep -v '^postgres:')
 say "Keycloak will start with the image in k8s/base/keycloak.yaml: $manifest_image"
 if [ "$manifest_image" != "$KEYCLOAK_LOCAL_IMAGE" ]; then
   echo "WARNING: versions.env says KEYCLOAK_LOCAL_IMAGE=$KEYCLOAK_LOCAL_IMAGE. The two should agree."

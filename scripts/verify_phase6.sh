@@ -18,7 +18,7 @@ kc()   { kubectl --context "$CTX" "$@"; }
 if ! kubectl config get-contexts -o name 2>/dev/null | grep -qx "$CTX"; then echo "kubectl has no context named $CTX."; exit 1; fi
 
 echo "== Manifests and pinned versions"
-mk=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}')
+mk=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}' | grep -v '^postgres:')
 if [ "$mk" = "$KEYCLOAK_LOCAL_IMAGE" ]; then ok "keycloak.yaml uses KEYCLOAK_LOCAL_IMAGE ($mk)"; else fail "keycloak.yaml image '$mk' differs from KEYCLOAK_LOCAL_IMAGE '$KEYCLOAK_LOCAL_IMAGE'"; fi
 ma=$(grep -E '^[[:space:]]+image:' k8s/base/app.yaml | awk '{print $2}')
 if [ "$ma" = "$APP_LOCAL_IMAGE" ]; then ok "app.yaml uses APP_LOCAL_IMAGE ($ma)"; else fail "app.yaml image '$ma' differs from APP_LOCAL_IMAGE '$APP_LOCAL_IMAGE'"; fi

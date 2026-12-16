@@ -25,7 +25,7 @@ if ! kubectl config get-contexts -o name 2>/dev/null | grep -qx "$CTX"; then ech
 echo "== Manifests and pinned versions"
 bi=$(grep -E '^[[:space:]]+image:' k8s/base/backup.yaml | awk '{print $2}')
 if [ "$bi" = "$POSTGRES_IMAGE" ]; then ok "backup.yaml runs the same PostgreSQL image as the server (POSTGRES_IMAGE, pinned by digest)"; else fail "backup.yaml image '$bi' differs from POSTGRES_IMAGE '$POSTGRES_IMAGE'"; fi
-mk=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}')
+mk=$(grep -E '^[[:space:]]+image:' k8s/base/keycloak.yaml | awk '{print $2}' | grep -v '^postgres:')
 if [ "$mk" = "$KEYCLOAK_LOCAL_IMAGE" ]; then ok "keycloak.yaml uses KEYCLOAK_LOCAL_IMAGE ($mk)"; else fail "keycloak.yaml image '$mk' differs from KEYCLOAK_LOCAL_IMAGE '$KEYCLOAK_LOCAL_IMAGE'"; fi
 df=$(grep -E '^ARG KEYCLOAK_IMAGE=' keycloak/Dockerfile | head -1 | sed 's/^ARG KEYCLOAK_IMAGE=//')
 if [ "$df" = "$KEYCLOAK_IMAGE" ]; then ok "the Dockerfile default base image equals KEYCLOAK_IMAGE ($KEYCLOAK_VERSION)"; else warn "the Dockerfile default base image differs from KEYCLOAK_IMAGE (scripts/set_keycloak_version.sh aligns them)"; fi
