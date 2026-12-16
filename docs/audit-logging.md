@@ -13,6 +13,7 @@ fictional. The reasoning behind each choice and the measured results are in
 | Keycloak administrator events | Every change made through the admin console or API: operation, resource, the acting administrator's id, address, and the changed object (secrets masked) | The Keycloak database, and the Keycloak container's log | 365 days in the database |
 | Keycloak container log | The same events as one JSON object per line, with the server's own messages | The pod's log, copied hourly to the archive | Until the pod is replaced, then in the archive |
 | nginx access log | One line per request: time, client address, host, method and path (no query string), status, size, duration, user agent, and a request id (`rid=`) | The pod's log, copied hourly to the archive | Until the pod is replaced, then in the archive |
+| nginx error log | nginx's own messages, which share the pod's log with the access log: for example `access forbidden by rule` when an address outside the allow-list asks for the administration name. The format is fixed by nginx: date, time, level, the client address, the server name and the request line as received. It has no request id. It was not tested with a query string in the request line | The pod's log, copied hourly to the archive with the access lines | Until the pod is replaced, then in the archive |
 | Sample application access log | One line per request (client address, time, method and path without the query string, status, size, duration, user agent), ending with the request id nginx assigned | The pod's log, copied hourly to the archive | Until the pod is replaced, then in the archive |
 | Archive | Compressed JSON-lines copies of the three logs above, with a SHA-256 beside each file | Volume `audit-archive` (2 Gi), separate from the database and from the backups | 2190 days (six years) |
 
@@ -136,7 +137,7 @@ and the break-glass account are never deleted.
 `scripts/test_audit.py` performs the five audited actions of Part 1 on a test user and finds
 each one in the Keycloak log: a successful sign-in, a wrong password, a wrong authenticator code,
 a change of group by an administrator, and the disabling of the account by an administrator. It
-also checks that every nginx line carries a request id and no query string, and that stored
+also checks that every nginx access-log line carries a request id, that no nginx line has a query string, and that stored
 administrator events hold no password. On the cluster it reported 15 passed and 0 failed.
 
 ## Who may read and change the records

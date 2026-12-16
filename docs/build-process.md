@@ -3521,3 +3521,250 @@ the access-control and audit requirements of a hospital is not done.
 - *The export of the access review holds names and group membership.* It is protected by file
   modes and by being ignored by Git; encrypting it for the ticket and deleting the folder are steps
   of the runbook that a person performs.
+
+---
+
+## Part 2, Phase 8: HIPAA mapping, final documentation and a rebuild from scratch
+
+### Goal
+
+Connect each design decision to the access-control and audit provisions of the HIPAA Security Rule that a
+hospital's IT department would have to satisfy, finish the documentation set, write a five-minute
+demonstration, and prove that the repository can rebuild the whole system: delete the cluster, build it
+again from a clean checkout, run every test, and fix every gap the rebuild exposes. The mapping is in
+`docs/hipaa-mapping.md`, the demonstration in `docs/demo-script.md`, and the rebuild commands in the
+README section "Rebuilding the whole system from a clean checkout". This section records how they were
+arrived at, the time the rebuild took and the four defects it found.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Dates | 2026-12-15 and 2026-12-16 (regulatory sources); the rebuild ran on 2026-12-16 from 07:33:07 to 10:04:01 local time (UTC-05:00) |
+| Workstation | macOS on Apple silicon; Docker 29.7.2 with 7.7 GB of memory and 11 CPUs; kubectl client v1.36.1; kind v0.33.0; Python 3.9.6 |
+| Cluster built | One kind node, `kindest/node` v1.36.4; Calico v3.33.0 (operator v1.44.0); cert-manager v1.21.3 |
+| Software | Keycloak 26.8.2 (image `hospital-iam-keycloak:0.8.1`), PostgreSQL 17.12, nginx 1.30.7, application image `hospital-iam-app:0.6.2`; all as pinned in `versions.env` |
+| Repository | Branch `part2`, cloned at commit `843f9af` and brought forward during the rebuild by the four commits listed under "Issues encountered" |
+| New documents | `docs/hipaa-mapping.md`, `docs/demo-script.md` |
+| Changed documents | `README.md` (status, layout, pinned versions, the rebuild section), `docs/testing-guide.md`, `docs/upgrade.md`, `docs/backup-restore.md`, `docs/audit-logging.md` |
+| Changed code | `k8s/base/keycloak.yaml`, `k8s/base/audit.yaml`, `scripts/restore_db.sh`, `scripts/test_audit.py`, `scripts/verify_phase3.sh`, `scripts/verify_phase5.sh`, `scripts/verify_phase6.sh` |
+
+### Decisions
+
+**1. The mapping says "supports", dates its sources and separates what is required from what is proposed.**
+Every row of `docs/hipaa-mapping.md` names the provision of 45 CFR Part 164, whether it is required or
+addressable, the evidence in this repository (a configuration value, a test, a runbook or a measurement),
+and the gap or limit that the evidence leaves. The document states what it does not cover (risk analysis,
+training, business associate agreements, physical safeguards, incident response, encryption of the
+database volume at rest) and has a separate section for the January 2025 proposal, which is a proposal and
+not a requirement. The regulatory status was checked on 15 and 16 December 2026 against the eCFR, the Federal
+Register and HHS, and the date is written in the document. Between the two checks one item changed that
+matters for the sources: a final Privacy Rule of 16 November 2026 (published 19 November) was found, and the
+mapping states that summaries report the minimum necessary standard unchanged and that the rule's text of
+164.514(d) was not read.
+
+**2. What "from scratch" means here, and what it does not.** The old cluster was deleted (`kind delete
+cluster`), the folders that hold the previous backup key and administrator files were moved aside, and the
+system was built in a new directory from a new clone with a new `.env` of generated values, so nothing from
+the old installation could be reused: not a Secret, a certificate, an administrator or a backup key. The
+previous `.env`, administrator folder and backup folder were kept outside the repository under a
+`.pre-cleanroom` name. Two things were not cold: Docker's image cache survived, so the Docker builds could
+start from cached layers, and the rebuild was made from branch `part2` and not from a tag (see
+"Limitations").
+
+**3. A gap is fixed in the repository, not worked around in the instructions.** Each time a step failed,
+the cause was found, the repository was changed and committed, the clean checkout pulled the commit, and the
+step was run again, so that the final README sequence needs no knowledge that is not in the files.
+
+**4. Keycloak waits for PostgreSQL in an init container.** On the first start of the whole system every pod
+is created at once, and Keycloak exits when its first database connection is refused, so it crashed once and
+was restarted by Kubernetes. A restart worked, but a clean installation that begins with `RESTARTS 1` and an
+`ERROR: Failed to start server` in its log is not a clean start. A readiness check on Keycloak cannot help,
+because the process is not running when it fails. The init container `wait-for-postgres` runs `pg_isready`
+against the `postgres` Service, with the PostgreSQL image that is already on the node (so there is no new
+image to pin), the same restricted security settings as the other containers and a small resource request
+and limit.
+
+**5. nginx's error log has no request id and is not required to.** The request id is part of the access log
+format, which the manifest defines. nginx's own error log has a fixed format. The check now requires the id
+on access-log lines and still checks every nginx line, error lines included, for a query string. The error
+lines are useful: they are where the allow-list's refusals of the administration name are recorded.
+
+**6. The restore starts Keycloak from the whole base.** `restore_db.sh` applies `k8s/base` with kustomize and
+not the Keycloak file on its own, because the file names a ConfigMap that only kustomize completes.
+
+**7. The README's rebuild section is the quick start for Part 2,** and the per-phase sections stay as the
+record of how each part was built. Each of them states where a later phase changed a command.
+
+**8. The demonstration has three scenes and a fixed budget** (three logins become one; disable a user and
+show the effect; lose the database and restore it), with a preparation list and a recovery table, so that
+every figure it quotes can be traced to a test in this record.
+
+### Process
+
+1. The regulatory text was read first: 45 CFR 164.306, 164.308, 164.312, 164.316 and 164.514(d) on the eCFR,
+   the Federal Register entry of the January 2025 proposal, the HHS fact sheet on it, and the status of the
+   rulemaking. Each table row was written from a piece of evidence that exists in the repository.
+2. The rebuild was run in steps: safety copies, deletion and a new clone with a generated `.env`;
+   the preflight, the cluster and Calico; cert-manager, the certificate authority and its trust, and the
+   Secrets; the images and the backup key; `k apply -k k8s/base` and the rollouts; the fictional users and
+   the master realm's frontend URL; the first backup; the administrators; the realm settings and the checks;
+   the six `verify_phase*` scripts; and the restore drill. The commands are those of the README section.
+3. Each failure was diagnosed from the cluster, fixed in the repository, committed and pulled into the clean
+   checkout, and the step was run again (see the next section).
+4. The documents were written after the rebuild, from the commands that worked, and the figures in them were
+   compared with the recorded outputs.
+
+### Issues encountered
+
+**1. Keycloak crashed once on the first start.** `RESTARTS 1` appeared on the Keycloak pod, and the log of
+the previous container held a refused connection to PostgreSQL and `Failed to start server in
+(production) mode`. Cause: Keycloak started before PostgreSQL accepted connections (decision 4). The first
+version of the init container never finished: its pod stayed at `Init:0/1` with the log line
+`waiting for postgres` repeating and did not finish. `pg_isready` answered `no attempt` (exit status 3) and, run with
+`-U postgres`, `accepting connections` (exit status 0): the pod runs as user ID 1000, which has no name in
+the PostgreSQL image, and without a user name `pg_isready` cannot form its request. The command now carries
+`-U postgres`, as the server's own probes do. Proof: PostgreSQL was scaled to zero and the Keycloak pod
+deleted; the new pod stayed at `Init:0/1` printing `waiting for postgres`, and when PostgreSQL was scaled
+back up it started with `RESTARTS 0`. Commit `39384fe`.
+
+**2. One check failed because of a log line that is not an access line.** `test_audit.py` ended with 14
+passed and 1 failed: the check that every nginx log line ends with a request id found one line without. The
+line was an error-log line, `[error] ... access forbidden by rule`, written by nginx when `test_isolation.sh`
+presented an address outside the allow-list of the administration name. The audit test read it because it
+reads everything the nginx pod printed in the last 15 minutes. The same flaw was in `verify_phase6.sh`, which
+counts nginx's last 200 lines. Cause: nginx's error log has a fixed format of its own (decision 5). Both
+scripts now separate the error-log lines (a date and time in the form `2026/12/16 HH:MM:SS` followed by `[`)
+from the access-log lines. After the change the audit test ended `15 passed, 0 failed` with 410 access-log
+lines checked for a request id, one error-log line set aside, and 411 lines checked for a query string.
+Commit `62331a3`.
+
+**3. The verification scripts could not read the Keycloak manifest any more, and one image pin had drifted.**
+`verify_phase3.sh`, `verify_phase5.sh` and `verify_phase6.sh` each read the image of Keycloak with a search
+for `image:` lines in `k8s/base/keycloak.yaml` and expected one line. The init container added a second, so
+each reported that the image differed from `KEYCLOAK_LOCAL_IMAGE`; `restore_db.sh` used the same search and
+would have printed a false warning. They now skip the line of the PostgreSQL image. Separately,
+`verify_phase6.sh` and `sync_image_pins.py --check` reported that `k8s/base/audit.yaml` carried the Python
+digest `7249d558...` while `versions.env` and `app/Dockerfile` carried `168d3a5d...`. The history shows the
+cause: commit `04da7e4` (Phase 6) changed the pin in `versions.env` and `audit.yaml` from the older digest to
+the newer, and commit `7a2e42b` (the Phase 7 change to the CronJob start windows) wrote the older digest back
+into `audit.yaml`, because the copy of the file that was committed predated the Phase 6 pin. The check that
+would have caught it, `sync_image_pins.py --check`, had not been run since. `sync_image_pins.py` rewrote the
+line. Commit `cbb273e`.
+
+**4. The restore drill's last step could not start Keycloak.** `restore_db.sh --rebuild-volume` restored the
+database (14 user rows) and then ran `kubectl apply -f k8s/base/keycloak.yaml`, which rolled out a Keycloak
+pod that stayed at `Init:0/1` until the script's 420 seconds ended: `error: timed out waiting for the
+condition`. The pod's event was `MountVolume.SetUp failed for volume "password-blocklist" : configmap
+"keycloak-password-blocklist" not found`. Since Phase 6 the blocklist is a ConfigMap generated by kustomize,
+whose name carries a hash (`keycloak-password-blocklist-5gk8c2hc98`), and kustomize rewrites the reference in
+the Deployment; the file applied alone still names the unhashed ConfigMap. The restore drill had last been
+run in Phase 5, before the blocklist existed, and nothing in Phases 6 and 7 ran it again. The script now
+applies the whole base with `kubectl apply -k k8s/base`. The broken Deployment of the first attempt was
+repaired with the same command, the checks of that drill passed, and the whole drill was run again with the
+fixed script (see "Observations"). Commit `c8013c6`. The same defect was in the upgrade procedure
+(`docs/upgrade.md`, step 6) and in the upgrade commands of the README and the testing guide, which are
+corrected to `k apply -k k8s/base`.
+
+**5. Two mistakes of the rebuild instructions, corrected in the README.** The first instructions removed the
+bootstrap variables from `.env` before `retire-bootstrap` and did not delete the Secret `keycloak-admin`. The
+first order worked only because the shell still held the variables from an earlier step; the Secret remained,
+and `verify_phase6.sh` reported `Secret keycloak-admin still exists` and a warning that the shell still held
+`KC_BOOTSTRAP_ADMIN_PASSWORD`. The README now runs `retire-bootstrap` first and then removes the variables,
+deletes the Secret and unsets the variables. A second point is stated in the README: the two named
+administrators must sign in once, to set a password and enrol an authenticator, before `retire-bootstrap`
+will run, and `admin_setup.py status` reports them as not enrolled until they do (`Fewer than two named
+administrators have finished enrolment`). A third is a small one: `k get tigerastatus` prints `No resources
+found` for the first seconds after Calico is created.
+
+### Observations
+
+- *The rebuild took 2 hours 30 minutes 54 seconds on the wall clock*, from 07:33:07 to 10:04:01 on
+  2026-12-16. That figure includes the diagnosis and repair of the four defects above, waiting for a Keycloak
+  start that could not succeed (420 seconds), and the pauses between steps. It is not the time of an
+  uninterrupted rebuild, which was not measured.
+
+  The recorded points are: start 07:33:07; the cluster, Calico and the Secrets checked by about 07:54; the
+  init-container fix pulled by about 08:40; `test_audit.py` passing by about 09:13; the first restore drill
+  timing out by about 09:56; and the end, 10:04:01. The times other than the start and the end are those at
+  which the outputs were reported, not measured times of the steps.
+
+- *The images came from Docker's cache where they could,* so the time before the deployment is shorter than
+  on a machine that has never built them. No time for a cold machine is claimed.
+- *The first backup of the new cluster* was verified: 101 tables with data, and the checksum recorded in the
+  cluster matched the copy on the workstation.
+- *The audit export on the new cluster* wrote 5 files and 22 lines from 7 pods, with 0 days pruned.
+- *The administrators were created as in Phase 6.* `retire-bootstrap` refused until both named
+  administrators had enrolled, then deleted the bootstrap administrator and reported that its credentials
+  were refused (HTTP 400).
+- *The restore drill, run again with the fixed script.* The backup of 15:01:36 UTC was restored 7 seconds
+  later with `--rebuild-volume --yes`. Keycloak was out of service for 42 seconds: decrypting and preparing 1,
+  Keycloak stopped to database restored 14, database restored to Keycloak ready 28; the whole script took 43.
+  The user created after the backup was gone, the drill user signed in with the existing authenticator and was
+  not asked to enrol again, and the realm's signing keys and the master realm's frontend URL were
+  unchanged. The Phase 5 drill took 21 seconds; the longer start of Keycloak (28 seconds against 7) was not
+  investigated further.
+- *The revocation window on the new cluster.* The EHR served a disabled, signed-out user for 296 seconds and
+  refused access at 301; the second case of the test, which includes
+  an application restart, ended access after 13 seconds.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Workstation and cluster | `preflight.sh` `0 failure(s), 0 warning(s)`; every row of `tigerastatus` Available; `verify_phase2.sh` `0 failure(s), 0 warning(s)` |
+| Start order | PostgreSQL scaled to zero and Keycloak deleted: the new pod waits at `Init:0/1`, then starts with `RESTARTS 0` once PostgreSQL returns |
+| Realm | `apply_realm_settings.py --check`: every line `[ OK ]` |
+| Network | `test_isolation.sh` `16 passed, 0 failed` |
+| Sign-in and roles | `test_sso.py grid` `20 passed`; `admin` `6 passed`; `revocation` `4 passed` (all with `0 failed`) |
+| Kubernetes roles | `test_rbac.sh`: every answer matches the expectation (49 cases) |
+| Audit | `test_audit.py` `15 passed, 0 failed`; `check_logs_clean.sh` `11 passed, 0 failed`, none of the nine secret values of `.env` in any log |
+| Phases 2 to 5 | `verify_phase2.sh` to `verify_phase5.sh`: `0 failure(s), 0 warning(s)` after the repairs |
+| Phase 6 | `verify_phase6.sh` `0 failure(s), 1 warning(s)`: the two CRITICAL findings in the PostgreSQL image, accepted with reasons in `docs/image-security.md` |
+| Phase 7 | `verify_phase7.sh` `0 failure(s), 1 warning(s)`: a break-glass sign-in in the last 24 hours, made by the drill of the rebuild |
+| Restore drill | `Keycloak is ready.`; `test_restore.py verify` `5 passed, 0 failed` |
+| Documents | `docs/hipaa-mapping.md`: eleven rows, each with its provision, type, evidence and gap; every figure of the documents compared with the outputs recorded above |
+
+### State at the end of Part 2, Phase 8
+
+```
+hospital-iam/
+  README.md                  status Complete; the rebuild section is the Part 2 quick start
+  k8s/base/keycloak.yaml     init container wait-for-postgres
+  k8s/base/audit.yaml        Python image pin equal to versions.env
+  scripts/restore_db.sh      starts Keycloak with kubectl apply -k k8s/base
+  scripts/test_audit.py      request-id check on access-log lines only
+  scripts/verify_phase3.sh, verify_phase5.sh, verify_phase6.sh   read the Keycloak image, skip the init container
+  docs/
+    hipaa-mapping.md         design decisions against 45 CFR 164, with the status of the proposed rule
+    demo-script.md           the five-minute demonstration
+    build-process.md         this section
+```
+
+Part 2 is complete: the Git tag `part2-complete` marks the commit that holds these files.
+
+### Limitations
+
+- *The rebuild was not made from the tag.* It was made from branch `part2`, cloned at `843f9af` and brought up to
+  date with four commits during the run. The tag `part2-complete` marks a later commit that includes those
+  commits and the documents, and a second rebuild from the tag was not made.
+- *The README was written from the rebuild and not followed by a second person.* The rebuild followed the
+  same commands, given as numbered steps during the run, and the README section was written afterwards from
+  the ones that worked. That the README alone reproduces the system rests on those commands being the ones
+  that were run; it was not tested by following the README text.
+- *The rebuild is not a cold-machine time.* Docker's cache and the base images were present, and the time
+  includes the repairs and the pauses.
+- *The upgrade procedure was not run again.* Its command was corrected to `k apply -k k8s/base`, the form
+  that the restore, the rollout of Phase 6 and the rebuild all used, but the upgrade and its rollback were
+  not rehearsed after Phase 6.
+- *The first sign-in of the two named administrators was made by hand in a browser,* as the procedure says,
+  and is not automated.
+- *nginx's error log records the request line as it was received.* A refused request that carries a query
+  string would be written to that log with it, whereas the access log never holds one. The refusals seen in
+  the rebuild carried none, and a request with a query string was not tried.
+- *The regulatory status is a status on a date.* The mapping was checked on 15 and 16 December 2026; the
+  proposed Security Rule had not been finalized, and the Privacy Rule of November 2026 was read through
+  summaries for the one provision this project cites. Both should be checked again before the document is
+  relied on.
+- *Evidence in the mapping is the evidence of a fictional installation.* The numbers are this project's
+  choices and tests, and the mapping is not legal or compliance advice.

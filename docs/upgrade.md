@@ -171,9 +171,14 @@ the builds on that minor in the last number. A tag is never reused for a differe
    when it starts.
 
    ```bash
-   k apply -f k8s/base/keycloak.yaml
+   k apply -k k8s/base
    time k -n hospital-iam rollout status deploy/keycloak --timeout=600s
    ```
+
+   The command applies the whole base with kustomize and not the Keycloak file on its own,
+   because the file names the password blocklist as a ConfigMap whose name kustomize completes
+   with a hash. Applied alone, the new pod stays at `Init:0/1` with the event
+   `configmap "keycloak-password-blocklist" not found`.
 
    **Expect:** `deployment "keycloak" successfully rolled out`. Note the `time` figure; it is
    the outage.
@@ -236,6 +241,7 @@ Only after step 10 is the pre-upgrade backup optional. Until then it is the roll
 | `rollout status` times out | `k -n hospital-iam logs deploy/keycloak` and `k -n hospital-iam describe pod -l app.kubernetes.io/name=keycloak`. An image that is not on the node shows `ErrImagePull`: repeat step 5 |
 | `set_keycloak_version.sh` says `Cannot write` | One of the three files is read-only. The message names it; `ls -lO versions.env keycloak/Dockerfile k8s/base/keycloak.yaml` shows whether a permission or a file flag is the cause. Nothing was changed |
 | `build_keycloak_image.sh` says the image does not report the version | The pinned digest does not match the tag. Do not continue; repeat step 4 so that the digest is read again |
+| The new pod stays at `Init:0/1` | Either the init container is waiting for PostgreSQL (`k -n hospital-iam logs deploy/keycloak -c wait-for-postgres`), or the Keycloak file was applied without the rest of the base and the ConfigMap `keycloak-password-blocklist` was not found (`k -n hospital-iam describe pod -l app.kubernetes.io/name=keycloak`). Run `k apply -k k8s/base` |
 | The log shows migration errors, or Keycloak restarts repeatedly | Do not retry the upgrade in place. Roll back (section 7), then read the error |
 | `verify_phase5.sh` fails on the schema version | The new Keycloak has not finished migrating, or did not run. Read the log and the pod's state before anything else |
 | Sign-in works but a check in step 8 fails | Decide with the release notes whether it is a configuration change that the new version needs (section 9) or a defect; if it cannot be fixed within the window, roll back |

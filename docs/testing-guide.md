@@ -7,8 +7,10 @@ Part 1 system is on the `part1-complete` tag. The Kubernetes cluster foundation
 (Part 2, Phase 2), the PostgreSQL and Keycloak deployment (Part 2, Phase 3) and the
 sample application, proxy and network policies (Part 2, Phase 4), the backups, the restore
 drill and the Keycloak upgrade (Part 2, Phase 5), and the audit logging and hardening (Part 2,
-Phase 6) are checked separately, in the last five sections; they do not need the containers
-described here.
+Phase 6), the runbooks, access review and routine checks (Part 2, Phase 7), and the system rebuilt from
+a clean checkout (Part 2, Phase 8) are checked separately, in the sections that follow the manual tests; they do not need the containers
+described here. The manual tests below were written for the containers at `localhost`; "Running the
+manual tests on the cluster (HTTPS names)" says how to run them against the cluster.
 
 ## Before you begin
 
@@ -218,6 +220,35 @@ To recreate only the demo users, run `python3 keycloak/demo/load_demo_users.py
 | Redirect or cookie errors | Use `http://localhost:5050`, not `127.0.0.1` |
 | Authenticator codes are rejected | Make sure the phone's clock is set automatically |
 | An authenticator entry stops working after removing the containers | Expected; the database, and with it every enrollment, is discarded |
+
+## Running the manual tests on the cluster (HTTPS names)
+
+The ten tests above were written for the containers of the README section "Running the Phase 1
+images", at `localhost`. On the cluster the same tests run unchanged against the HTTPS names that
+the nginx proxy serves, with the local authority trusted (`cluster-ca.pem`, README "Building the
+cluster foundation", step 4). Use a private window for each user, as before.
+
+| In the tests above | On the cluster |
+|---|---|
+| Sample applications at `http://localhost:5050` | `https://apps.hospital.test/` |
+| Hospital user sign-in at `http://localhost:8080/realms/hospital/account` | `https://iam.hospital.test/realms/hospital/account` |
+| Admin console at `http://localhost:8080`, signed in as the bootstrap administrator | `https://iam-admin.hospital.test/`, signed in as a named administrator (`ivy.it.admin` or `sam.it.admin`, each with an authenticator). The bootstrap administrator no longer exists. The console answers only from the allow-listed address; the realm to choose is **Hospital IAM (Fictional)** (`#/hospital/` in the address) |
+| Admin console accounts (the `.env` administrator) | The named administrators' first passwords are in `~/.hospital-iam-admin/initial-passwords.txt` on the workstation, and each person changes theirs at the first sign-in |
+| `docker logs keycloak 2>&1 \| grep "org.keycloak.events"` (test 10) | `k -n hospital-iam logs deploy/keycloak` for the JSON log, or `python3 scripts/audit_query.py signins nina.nurse` and `python3 scripts/audit_query.py admin-actions 1` |
+| `http://localhost:9000/health/ready` | Not published. `k -n hospital-iam get pods` shows readiness, and `python3 scripts/routine_checks.py daily` reports it |
+| Always use `localhost`, not `127.0.0.1` | Always use the three names; the proxy refuses any other name during the TLS handshake, and a browser shows no certificate warning when `cluster-ca.pem` is trusted |
+
+What differs in the expected results:
+
+- Test 8 (revoking access) is the measured window: the dashboard redirects within about five minutes
+  (the measured figures are 297 seconds served and 302 seconds refused), and an application restart
+  removes access at once (`docs/runbooks/offboarding.md`).
+- Test 10 is answered by the JSON log and `scripts/audit_query.py`, and the events in the administration
+  console are the same as before.
+- The users of "Accounts" exist in the cluster after `keycloak/demo/load_demo_users.py`, with the password
+  `DEMO_USER_PASSWORD` from `.env`, and the first sign-in is the same two steps.
+- The automated equivalents of tests 1 to 9, run over HTTPS, are `python3 scripts/test_sso.py grid`,
+  `python3 scripts/test_sso.py admin` and `python3 scripts/test_sso.py revocation`.
 
 ## Checking the cluster foundation (Part 2, Phase 2)
 
@@ -469,7 +500,8 @@ empty database shows `Realm 'hospital' imported` instead.
 |---|---|
 | The Keycloak pod is `ErrImagePull` or `ImagePullBackOff` | The image is not on the node. Load it again with `kind load docker-image "$KEYCLOAK_LOCAL_IMAGE" --name "$KIND_CLUSTER_NAME"`, or with the archive method in the README |
 | `curl` to `localhost:18080` or `19000` returns nothing (HTTP status 000) | The port-forward is not running or is bound to a replaced pod. Stop it and start it again |
-| The Keycloak pod restarts with `Failed to obtain JDBC connection` or an authentication error | PostgreSQL is not Ready, or `KEYCLOAK_DB_PASSWORD` in `.env` was changed after PostgreSQL first started. The role is created once, so the password in the database does not follow `.env` |
+| The Keycloak pod restarts with `Failed to obtain JDBC connection` or an authentication error | PostgreSQL is not Ready, or `KEYCLOAK_DB_PASSWORD` in `.env` was changed after PostgreSQL first started. The role is created once, so the password in the database does not follow `.env`. (A restart because PostgreSQL was still starting no longer happens: the init container makes Keycloak wait.) |
+| The Keycloak pod stays at `Init:0/1` | Read the init container's log: `k -n hospital-iam logs deploy/keycloak -c wait-for-postgres`. `waiting for postgres` repeating means PostgreSQL does not accept connections yet (`k -n hospital-iam get pods`; it is Ready when `postgres-0` shows `1/1`). No log at all, and the event `MountVolume.SetUp failed for volume "password-blocklist" : configmap "keycloak-password-blocklist" not found` (`k -n hospital-iam describe pod -l app.kubernetes.io/name=keycloak`), means the Keycloak file was applied on its own: apply the whole base with `k apply -k k8s/base` |
 | `verify_phase3.sh` reports `OOMKilled` | Keycloak's memory limit in `k8s/base/keycloak.yaml` is too low for its heap |
 | The administrator sign-in is refused (HTTP 401) | Before Part 2, Phase 6: the values in `.env` differ from those in Secret `keycloak-admin`, or the bootstrap administrator was created earlier with other values. After Phase 6 the scripts sign in with the `iam-automation` client; see the troubleshooting table of the last section |
 | The admin console in a browser redirects to `iam-admin.hospital.test` | Expected: that is the admin console's own hostname, served by the proxy once Phase 4 is deployed (next section). Before that, use the admin REST API through the port-forward |
@@ -709,7 +741,7 @@ bash scripts/backup_now.sh
 bash scripts/backup_fetch.sh
 bash scripts/set_keycloak_version.sh 26.8.2 0.8.0
 bash scripts/build_keycloak_image.sh
-k apply -f k8s/base/keycloak.yaml
+k apply -k k8s/base
 k -n hospital-iam rollout status deploy/keycloak --timeout=600s
 k -n hospital-iam logs deploy/keycloak | grep -iE "Keycloak 26|Updating database|Migrat"
 bash scripts/verify_phase5.sh
@@ -850,8 +882,8 @@ python3 scripts/test_audit.py
 authenticator code, is moved to another group and is disabled, and each of the five is found in the
 Keycloak log as a JSON object (`LOGIN`; `LOGIN_ERROR` with `invalid_user_credentials`; a second
 `LOGIN_ERROR`; a `GROUP_MEMBERSHIP` administrator event; a `USER` administrator event with
-`previous_enabled` true and `updated_enabled` false). Every nginx line has a request id and none has
-a query string, and no stored administrator event holds a password. The last line is `15 passed, 0
+`previous_enabled` true and `updated_enabled` false). Every nginx access-log line has a request id, no nginx line
+has a query string (the error-log lines nginx writes for a refused address are set aside for the request id), and no stored administrator event holds a password. The last line is `15 passed, 0
 failed.` The test user is removed at the end.
 
 **B. Nothing that must not be logged is in a log.**
@@ -934,8 +966,8 @@ k -n hospital-iam logs deploy/keycloak --tail=3
 k -n hospital-iam logs deploy/nginx --tail=3
 ```
 
-**Expect:** Keycloak lines that are JSON objects; nginx lines ending `rid=` and 32 hexadecimal
-characters, with no `?` in the request path.
+**Expect:** Keycloak lines that are JSON objects; nginx access-log lines ending `rid=` and 32 hexadecimal
+characters, with no `?` in the request path. A line that begins with a date such as `2026/12/16 14:01:20 [error]` is nginx's own error log (for example `access forbidden by rule` after an address outside the allow-list was refused) and has no request id.
 
 **I. The export objects.**
 
@@ -990,8 +1022,8 @@ curl --http2 -s -o /dev/null -w '%{http_code} HTTP/%{http_version}\n' --cacert c
 | Symptom | Cause and fix |
 |---|---|
 | `audit_export_now.sh` says `CronJob audit-export does not exist` | The manifests were not applied: `k apply -k k8s/base` |
-| `verify_phase6.sh` fails `every nginx line ends with a request id` | nginx still runs the old log format, because a changed ConfigMap does not restart it: `k -n hospital-iam rollout restart deploy/nginx` |
-| `verify_phase6.sh` fails `the Keycloak log is JSON` | The pod was started before `KC_LOG_CONSOLE_OUTPUT=json` was applied. Apply `k8s/base/keycloak.yaml` and wait for the rollout |
+| `verify_phase6.sh` fails `every one of the last N nginx access-log lines ends with a request id` | nginx still runs the old log format, because a changed ConfigMap does not restart it: `k -n hospital-iam rollout restart deploy/nginx` |
+| `verify_phase6.sh` fails `the Keycloak log is JSON` | The pod was started before `KC_LOG_CONSOLE_OUTPUT=json` was applied. Run `k apply -k k8s/base` and wait for the rollout |
 | `verify_phase6.sh` fails `the live realm differs` | Run `python3 scripts/apply_realm_settings.py`, which applies the values that differ, and run the check again |
 | `check_logs_clean.sh` reports a match | Run it again and read which search matched; a count above zero for tokens, codes, passwords or secrets is a real finding: find the line with `k -n hospital-iam logs <pod>` and the matched search term, and fix the component that logs it |
 | `admin_setup.py create` or `retire-bootstrap` says the bootstrap administrator is needed | Both sign in with the bootstrap credentials, so `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD` must be in `.env` and loaded into the shell (`set -a; . ./.env; set +a`). `status`, `drill-break-glass` and every other script use the `iam-automation` client |
@@ -1165,3 +1197,75 @@ table that this test enforces.
 | `audit_query.py breakglass` says a role is missing | Grant `view-events` on the master realm to the `iam-automation` service account in the console (realm master, Clients, `iam-automation`, Service account roles) |
 | `admin_setup.py rotate-break-glass` stops with `The password has already changed` | The sign-in page or the enrolment page did not behave as the script expects, or Keycloak did not answer. The new password was not saved anywhere, so run `rotate-break-glass` again (not `drill-break-glass`), signing in again as the named administrator |
 | `verify_phase7.sh` warns that a rehearsal record is empty | The table at the foot of that runbook has no completed row; it is filled in when the runbook is rehearsed |
+
+## Checking the system rebuilt from a clean checkout (Part 2, Phase 8)
+
+These checks cover the README section "Rebuilding the whole system from a clean checkout" and the Phase 8
+documents. Run them from the repository root with `. scripts/k8s_env.sh` loaded. The commands of each phase
+section above still apply; this section adds what is specific to a rebuild. The README section ends with a
+table of the results to expect.
+
+**A. What each step of the rebuild should give.**
+
+| Step | Check | Expect |
+|---|---|---|
+| 1 | `bash scripts/preflight.sh` | `0 failure(s), 0 warning(s)` |
+| 2 | `k get tigerastatus` | Every row `True` under `AVAILABLE` (it prints `No resources found` for the first seconds) |
+| 3 | `bash scripts/verify_phase2.sh \| tail -6` | `0 failure(s), 0 warning(s)` |
+| 5 | `k -n hospital-iam get pods` | `postgres-0`, `keycloak`, `sample-app` and `nginx` each `1/1 Running`, Keycloak with `0` restarts |
+| 6 | `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:18080/realms/master` through the port-forward | `200`, then nine users created and the frontend URL set |
+| 7 | `bash scripts/backup_now.sh` and `backup_fetch.sh` | A `.dump.gpg` file copied to the workstation, with `SHA-256 matches the value recorded at backup time` |
+| 8 | `python3 scripts/admin_setup.py status` before the first sign-ins | `[FAIL]` for each named administrator (`has not finished enrolment`): expected |
+| 8 | `retire-bootstrap` before both have enrolled | `Fewer than two named administrators have finished enrolment`: expected, and nothing is deleted |
+| 8 | `python3 scripts/admin_setup.py status \| grep -E "FAIL"` after both have enrolled | No output; `retire-bootstrap` then reports the bootstrap administrator deleted and its credentials refused (HTTP 400) |
+| 9 | The checks of the README step 9 | The results of the table that ends that section |
+| 10 | The restore drill | `Keycloak is ready.` and `test_restore.py verify` `5 passed, 0 failed` |
+
+**B. Keycloak waits for PostgreSQL.** This stops the database, restarts Keycloak while it is down, and brings
+the database back. The volume stays, so no data is lost.
+
+```bash
+k -n hospital-iam scale statefulset/postgres --replicas=0
+k -n hospital-iam wait --for=delete pod/postgres-0 --timeout=120s
+k -n hospital-iam delete pod -l app.kubernetes.io/name=keycloak
+sleep 25
+k -n hospital-iam get pods -l app.kubernetes.io/name=keycloak
+k -n hospital-iam logs deploy/keycloak -c wait-for-postgres --tail=2
+k -n hospital-iam scale statefulset/postgres --replicas=1
+k -n hospital-iam rollout status statefulset/postgres --timeout=300s
+k -n hospital-iam rollout status deploy/keycloak --timeout=600s
+k -n hospital-iam get pods
+```
+
+**Expect:** after the `sleep`, the Keycloak pod shows `Init:0/1` and the log shows `waiting for postgres`.
+After PostgreSQL returns, both rollouts finish and the Keycloak pod is `1/1 Running` with `RESTARTS` `0`.
+
+**C. The documents point at things that exist.** Every repository path that `docs/hipaa-mapping.md` and
+`docs/demo-script.md` name with a directory exists:
+
+```bash
+for d in docs/hipaa-mapping.md docs/demo-script.md; do
+  grep -o '`[A-Za-z0-9_./-]*/[A-Za-z0-9_./-]*\.\(md\|py\|sh\|yaml\|json\|env\|pem\)`' $d | tr -d '`' | sort -u |
+    while read f; do [ -e "$f" ] || echo "missing: $f"; done
+done
+```
+
+**Expect:** no output.
+
+**D. The mapping's evidence runs.** The commands the mapping names as evidence are the checks of the earlier
+sections: `python3 scripts/test_sso.py grid` (20 passed), `python3 scripts/test_sso.py revocation`,
+`bash scripts/test_isolation.sh`, `bash scripts/test_rbac.sh`, `python3 scripts/test_audit.py`,
+`bash scripts/check_logs_clean.sh`, `python3 scripts/admin_setup.py status` and `python3 scripts/test_restore.py`.
+`docs/hipaa-mapping.md` ends its mapping with a table of the results of these checks on the rebuilt cluster.
+
+### Troubleshooting the rebuild
+
+| Symptom | Cause and fix |
+|---|---|
+| `k get tigerastatus` prints `No resources found` | Calico was created seconds ago; run it again until every row is `True` |
+| The Keycloak pod stays at `Init:0/1` | See the table "Troubleshooting PostgreSQL and Keycloak": PostgreSQL is not accepting connections, or Keycloak was applied without the rest of the base |
+| `verify_phase6.sh` reports `Secret keycloak-admin still exists` | The cleanup after `retire-bootstrap` was not done: `k -n hospital-iam delete secret keycloak-admin` |
+| `verify_phase6.sh` warns that the shell still has `KC_BOOTSTRAP_ADMIN_PASSWORD` | Run `unset KC_BOOTSTRAP_ADMIN_USERNAME KC_BOOTSTRAP_ADMIN_PASSWORD`, or open a new terminal |
+| `verify_phase6.sh` or `sync_image_pins.py --check` reports that an image differs from `versions.env` | A manifest carries an older pin: `python3 scripts/sync_image_pins.py` writes the pinned references into `k8s/base` and `app/Dockerfile` |
+| `restore_db.sh` ends with `Keycloak did not become ready` | `k -n hospital-iam describe pod -l app.kubernetes.io/name=keycloak`; a missing ConfigMap in the events means Keycloak was not applied with `kubectl apply -k k8s/base` |
+| `retire-bootstrap` says `Fewer than two named administrators have finished enrolment` | Each named administrator must sign in once at `https://iam-admin.hospital.test/`, set a password and enrol an authenticator |

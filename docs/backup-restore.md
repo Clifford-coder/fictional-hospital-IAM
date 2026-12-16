@@ -209,7 +209,7 @@ Decrypted to /var/folders/.../restore.dump (271051 bytes).
 [16:25:49] Copying the dump into the PostgreSQL pod.
 [16:25:49] Running pg_restore (single transaction).
 [16:25:49] Restore finished: 11 user row(s) in the database (including service accounts and the administrator).
-[16:25:49] Starting Keycloak from k8s/base/keycloak.yaml.
+[16:25:49] Starting Keycloak from the repository's manifests (kubectl apply -k k8s/base).
 [16:25:55] Keycloak is ready.
 
 Elapsed times (seconds):
@@ -230,7 +230,9 @@ In order, the script:
 5. copies the dump into the PostgreSQL pod and runs
    `pg_restore --no-owner --exit-on-error --single-transaction`, so the restore either
    applies completely or not at all;
-6. applies `k8s/base/keycloak.yaml` and waits until Keycloak is ready;
+6. applies the repository's manifests with `kubectl apply -k k8s/base` (the whole base, because
+   the Keycloak file refers to a ConfigMap that only kustomize completes) and waits until
+   Keycloak is ready;
 7. removes the decrypted copies, on the workstation and in the pod.
 
 If `pg_restore` fails, the script says so and stops with the database empty and Keycloak
@@ -298,12 +300,13 @@ by changing the schedule in `k8s/base/backup.yaml`.
 |---|---|---|---|---|---|
 | Restore drill | `--rebuild-volume` | 14:25:44 UTC | 14:30:51 UTC | 5 minutes of changes (the user `zz.drill.postbackup`) | 21 s (14 s to restore, 7 s for Keycloak to become ready) |
 | Rollback rehearsal | default | 16:12:59 UTC | 16:25:45 UTC | 12 minutes 46 seconds of changes | 10 s (4 s to restore, 6 s for Keycloak to become ready) |
+| Restore drill on the cluster rebuilt in Phase 8 | `--rebuild-volume` | 15:01:36 UTC (`keycloak-20261216T150136Z`) | 15:01:43 UTC | 7 seconds of changes (the user `zz.drill.postbackup`) | 42 s (14 s to restore, 28 s for Keycloak to become ready) |
 
 How to read these figures:
 
 - they are timed by the script from the moment Keycloak is stopped until it is ready; the
   decryption on the workstation (under one second) is not outage time;
-- the database is small (11 user rows, a 0.27 MB dump). Restore time grows with the data,
+- the database is small (11 user rows, a 0.27 MB dump; 14 rows in the Phase 8 drill, which had the named administrators and the demo users). Restore time grows with the data,
   and the pod and volume that the `--rebuild-volume` mode creates add to it;
 - they leave out the time a person takes to notice the problem, choose a backup and type the
   command, which in a real incident is the larger part;
@@ -337,7 +340,7 @@ How to read these figures:
 | `Decryption failed (wrong key for this file, or the file is damaged)` | The private key is not the one the file was encrypted to, for example after `--force`. Point `BACKUP_KEY_DIR` at the folder holding the old key, or use `backup-private.key.<stamp>` from the renamed pair |
 | `The SHA-256 of ... does not match` | The file is damaged or incomplete. Fetch it again; if it is still wrong, use the previous backup |
 | `pg_restore failed. The database is empty and Keycloak is stopped.` | The restore is one transaction, so nothing partial exists. Read the error above the message, fix the cause and run the script again with the same file |
-| Keycloak does not become ready after a restore | `k -n hospital-iam logs deploy/keycloak`. Check that the image named in `k8s/base/keycloak.yaml` exists on the node (`docker exec "${KIND_CLUSTER_NAME}-control-plane" crictl images`) and is not older than the backup's Keycloak version |
+| Keycloak does not become ready after a restore | `k -n hospital-iam get pods`. If the pod is at `Init:0/1`, read `k -n hospital-iam describe pod -l app.kubernetes.io/name=keycloak`: the event `configmap "keycloak-password-blocklist" not found` means Keycloak was applied without the rest of the base, and `k apply -k k8s/base` repairs it; otherwise the init container is waiting for PostgreSQL (`k -n hospital-iam logs deploy/keycloak -c wait-for-postgres`). Otherwise `k -n hospital-iam logs deploy/keycloak`. Check that the image named in `k8s/base/keycloak.yaml` exists on the node (`docker exec "${KIND_CLUSTER_NAME}-control-plane" crictl images`) and is not older than the backup's Keycloak version |
 | The backup volume is full | Seven backups of about 0.3 MB use well under 1 % of the 2 Gi volume. If it is full, something else is writing to it: `bash scripts/backup_fetch.sh --list` |
 
 ## 11. Limitations
