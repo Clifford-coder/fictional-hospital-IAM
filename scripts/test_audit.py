@@ -8,7 +8,7 @@ A test user (zz.audit.nurse) is created through the admin API and then:
     4. is moved to another group by an admin      -> a GROUP_MEMBERSHIP administrator event
     5. is disabled by an admin                    -> a USER administrator event, enabled false
 Each is looked for in the Keycloak container's log, which must be JSON, one object per line.
-Also checked: every nginx log line carries a request id and no query string, and the stored
+Also checked: every nginx access-log line carries a request id, no nginx line holds a query string, and the stored
 administrator events hold no password. The user is removed at the end.
 
 Run from the repository root with the environment loaded (. scripts/k8s_env.sh):
@@ -175,17 +175,30 @@ def check_logs(uid, person, who):
         t.bad("the administrator event for the user's creation was not found in the database")
 
 
+# nginx's own error log goes to the same stream as its access log, in a fixed format that cannot
+# carry a request id (for example the line written when the admin-name allow-list refuses an
+# address). Only access-log lines are expected to end with rid=.
+ERROR_LOG_LINE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} \[")
+
+
 def check_nginx():
     code, text = t.nginx_logs()
     lines = [l for l in text.splitlines() if l.strip()]
     if code != 0 or not lines:
         t.bad("the nginx log could not be read")
         return
-    no_rid = [l for l in lines if not re.search(r" rid=[0-9a-f]{32}$", l)]
+    error_lines = [l for l in lines if ERROR_LOG_LINE.match(l)]
+    access_lines = [l for l in lines if not ERROR_LOG_LINE.match(l)]
+    if not access_lines:
+        t.bad("the nginx log holds no access-log line")
+        return
+    no_rid = [l for l in access_lines if not re.search(r" rid=[0-9a-f]{32}$", l)]
     with_query = [l for l in lines if re.search(r'"(GET|POST|PUT|DELETE|HEAD|OPTIONS) [^"]*\?', l)]
-    (t.ok if not no_rid else t.bad)("every nginx log line ends with a request id (%d lines checked%s)" % (
-        len(lines), "" if not no_rid else "; %d without" % len(no_rid)))
-    (t.ok if not with_query else t.bad)("no nginx log line holds a query string")
+    (t.ok if not no_rid else t.bad)("every nginx access-log line ends with a request id (%d lines checked%s)" % (
+        len(access_lines), "" if not no_rid else "; %d without" % len(no_rid)))
+    if error_lines:
+        t.info("%d nginx error-log line(s) set aside: that log has a fixed format with no request id" % len(error_lines))
+    (t.ok if not with_query else t.bad)("no nginx log line holds a query string (%d lines checked, error-log lines included)" % len(lines))
     sample = next((l for l in reversed(lines) if "login-actions/authenticate" in l), None)
     if sample:
         head, _, tail = sample.rpartition(' "')

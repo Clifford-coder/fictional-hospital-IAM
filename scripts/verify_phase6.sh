@@ -53,8 +53,10 @@ for l in sys.stdin:
 print(n)')
 if [ "$sample" -gt 0 ] && [ "$sample" = "$jsonl" ]; then ok "the Keycloak log is JSON ($jsonl of the last $sample lines parsed)"; else fail "the Keycloak log is not JSON ($jsonl of $sample lines parsed)"; fi
 rid=$(kc -n "$NS" logs deploy/nginx --tail=200 2>/dev/null | grep -c ' rid=[0-9a-f]\{32\}$')
-all=$(kc -n "$NS" logs deploy/nginx --tail=200 2>/dev/null | grep -c .)
-if [ "$all" -gt 0 ] && [ "$rid" = "$all" ]; then ok "every one of the last $all nginx lines ends with a request id"; else fail "$rid of $all nginx lines end with a request id"; fi
+# nginx's error log (for example, a refused address on the admin name) shares the stream and has a
+# fixed format with no request id, so only access-log lines are counted.
+all=$(kc -n "$NS" logs deploy/nginx --tail=200 2>/dev/null | grep -v -E '^[0-9]{4}/[0-9]{2}/[0-9]{2} [0-9:]{8} \[' | grep -c .)
+if [ "$all" -gt 0 ] && [ "$rid" = "$all" ]; then ok "every one of the last $all nginx access-log lines ends with a request id"; else fail "$rid of $all nginx access-log lines end with a request id"; fi
 if bash scripts/check_logs_clean.sh >"${TMPDIR:-/tmp}/logclean.$$" 2>&1; then ok "no token, code, password or secret value in any pod log ($(grep -c '^\[ OK \]' "${TMPDIR:-/tmp}/logclean.$$") searches)"; else fail "scripts/check_logs_clean.sh found something:"; grep -E '^\[FAIL\]|^       ' "${TMPDIR:-/tmp}/logclean.$$"; fi
 rm -f "${TMPDIR:-/tmp}/logclean.$$"
 
