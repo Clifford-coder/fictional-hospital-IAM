@@ -101,9 +101,10 @@ metadata:
 spec:
   schedule: "30 2 * * *"
   timeZone: "Etc/UTC"
-  # Never two backups at once, and a missed start (cluster down at 02:30) still runs for an hour.
+  # Never two backups at once. A missed start (cluster down or its workstation asleep at 02:30 UTC)
+  # still runs if the cluster is back within twelve hours.
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600
+  startingDeadlineSeconds: 43200
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:

@@ -78,9 +78,10 @@ metadata:
 spec:
   schedule: "7 * * * *"
   timeZone: "Etc/UTC"
-  # Never two exports at once; an export missed while the cluster was down still runs for an hour.
+  # Never two exports at once. An export missed while the cluster was down or its workstation
+  # asleep still runs if the cluster is back within three hours (several missed runs become one).
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600
+  startingDeadlineSeconds: 10800
   successfulJobsHistoryLimit: 2
   failedJobsHistoryLimit: 3
   jobTemplate:
@@ -112,7 +113,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: export
-              image: python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+              image: python:3.13.18-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50
               imagePullPolicy: IfNotPresent
               command: ["python3", "-I", "/scripts/export_logs.py"]
               env:
