@@ -13,7 +13,7 @@
 #        --rebuild-volume   deletes the PostgreSQL StatefulSet and its volume, then recreates
 #                           both from k8s/base/postgres.yaml: the "database server lost" case.
 #   4. loads the dump with pg_restore (one transaction: it applies completely or not at all)
-#   5. starts Keycloak again from k8s/base/keycloak.yaml (the image the repository says) and
+#   5. starts Keycloak again from the repository's manifests (the image the repository says) and
 #      waits until it is ready
 # Everything written to the database after the backup is lost. --yes skips the confirmation.
 # The decrypted dump exists only in a temporary folder and in the PostgreSQL pod's /tmp; both
@@ -113,8 +113,10 @@ users=$(kc -n "$NS" exec postgres-0 -c postgres -- psql -U keycloak -d keycloak 
 say "Restore finished: $users user row(s) in the database (including service accounts and the administrator)."
 T_DB=$(date +%s)
 
-say "Starting Keycloak from k8s/base/keycloak.yaml."
-kc -n "$NS" apply -f k8s/base/keycloak.yaml >/dev/null || exit 1
+say "Starting Keycloak from the repository's manifests (kubectl apply -k k8s/base)."
+# Not the Keycloak file on its own: the password blocklist ConfigMap it mounts has a hash in its
+# name that only kustomize adds, so the file alone points at a ConfigMap that does not exist.
+kc -n "$NS" apply -k k8s/base >/dev/null || exit 1
 if ! kc -n "$NS" rollout status deployment/keycloak --timeout=420s >/dev/null; then
   echo "Keycloak did not become ready: kubectl -n $NS logs deploy/keycloak"; exit 1
 fi
