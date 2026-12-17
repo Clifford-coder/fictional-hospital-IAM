@@ -150,10 +150,8 @@ hospital-iam/
   k8s/             cluster/kind-config.yaml, base/ (namespace.yaml, pki.yaml,
                    postgres.yaml, backup.yaml, audit.yaml, rbac.yaml, keycloak.yaml,
                    app.yaml, nginx.yaml, networkpolicies.yaml, kustomization.yaml;
-                   audit/export_logs.py, blocklist/hospital-blocklist.txt),
-                   overlays/local/ (empty, reserved)
-  nginx/           reserved; the proxy configuration is in the ConfigMaps of
-                   k8s/base/nginx.yaml
+                   audit/export_logs.py, blocklist/hospital-blocklist.txt;
+                   the proxy configuration is in the ConfigMaps of nginx.yaml)
   scripts/         preflight.sh, verify_realm.sh, reconcile_realm.py,
                    k8s_env.sh, test_netpol.sh, create_secrets.sh, verify_phase2.sh,
                    test_restart_persistence.sh, verify_phase3.sh,
